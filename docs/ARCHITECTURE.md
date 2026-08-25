@@ -6,7 +6,7 @@
 order_entry_bot/
 ```
 
-`order_entry_bot` 是 Python 包名，也是项目的主要代码目录。
+当前版本只保留正式录单链路：通过 `pyautogui` 控制鼠标键盘，通过 `opencv-python` 做 POS 界面模板识别。
 
 ## 总览
 
@@ -24,20 +24,16 @@ flowchart TD
     UI --> Workflow
     CLI --> Workflow
 
-    Workflow --> DriverChoice{"运行模式"}
-    DriverChoice -->|Dry-run| DryRun["模拟驱动\ndry_run.py\n不操作 POS"]
-    DriverChoice -->|真实运行| WinDriver["Windows POS 驱动\npywinauto_driver.py"]
-
-    WinDriver --> POS["伯俊 POS 客户端"]
-    DryRun --> SimLog["模拟步骤日志"]
+    Workflow --> Driver["视觉 POS 驱动\nvisual_driver.py"]
+    Driver --> Vision["截图与模板匹配\nvision.py"]
+    Driver --> Ocr["日期文本识别\nocr.py (RapidOCR)"]
+    Driver --> POS["伯俊智能POS 客户端\n外接显示器全屏"]
 
     Workflow --> Result["结果 Excel\nresult_writer.py"]
     Workflow --> Log["运行日志\nlogger.py"]
     Workflow --> Shot["失败截图\nscreenshots.py"]
-    Workflow --> Verify["浏览器校验\nbrowser_verify.py"]
 
-    Tools["控件探测工具\ntools/inspect_pos.py"] --> POS
-    Build["Windows 打包脚本\nscripts/build_windows.ps1"] --> Exe["dist/OrderEntryBot.exe"]
+    Build["Windows 打包脚本\nscripts/build_windows.ps1"] --> Exe["dist/OrderEntryBot/OrderEntryBot.exe"]
 ```
 
 ## 核心流程
@@ -48,37 +44,47 @@ sequenceDiagram
     participant UI as UI/CLI
     participant Reader as Excel Reader
     participant Workflow as Workflow
-    participant Driver as POS Driver
-    participant POS as 伯俊 POS
+    participant Driver as Visual Driver
+    participant Vision as OpenCV/PyAutoGUI
+    participant POS as 伯俊智能POS
     participant Output as 日志/结果/截图
 
-    Operator->>UI: 选择订单 Excel，点击开始
-    UI->>Reader: 读取 docs/orders.xlsx 或外部 Excel
+    Operator->>UI: 选择订单 Excel，点击预览
+    UI->>Reader: 读取订单 Excel
     Reader-->>UI: 返回 Order 列表和导入摘要
+    Operator->>UI: 核对后点击开始录单
     UI->>Workflow: 启动批量录单
     Workflow->>Driver: connect()
-    Driver->>POS: 连接或等待 POS 窗口
+    Driver->>POS: 定位并激活 POS 窗口
     Workflow->>Driver: prepare_cashier()
-    Driver->>POS: 登录/进入收银台
+    Driver->>Vision: 在 POS 窗口区域识别收银页节点
+    Vision-->>Driver: 节点坐标/置信度
 
     loop 每个订单
         Workflow->>Driver: select_order_date(order)
-        Driver->>POS: 选择单据日期
+        Driver->>POS: 打开单据日期下拉框
+        Driver->>Ocr: OCR识别下拉日期列表
+        Ocr-->>Driver: 日期候选及坐标
+        Driver->>POS: 点击目标日期/最早可选日期
+        Driver->>Ocr: 选后回读校验日期显示
         loop 每个商品
             Workflow->>Driver: enter_item(item)
             Driver->>POS: 粘贴条码并回车
             alt 数量为 1
                 Driver->>POS: 保持默认数量
-            else 数量大于 1
-                Driver->>POS: 定位商品行数量输入框并修改
+            else 数量大于 1（默认repeat_barcode策略）
+                Driver->>POS: 重复录入同一条码累加数量
             end
         end
+        Workflow->>Driver: verify_items(order)
+        Driver->>Ocr: OCR商品列表/数量单元格/总数量
+        Ocr-->>Driver: 条码与数量校验结果
         Workflow->>Driver: select_all_items()
         Driver->>POS: 全选商品
         Workflow->>Driver: change_order_total(order)
-        Driver->>POS: F9/总额折扣，选择特价，输入订单实收
+        Driver->>POS: F9 打开总额折扣，选择特价，输入订单实收
         Workflow->>Driver: checkout(order)
-        Driver->>POS: F5 收银，取消会员，回车生成订单
+        Driver->>POS: F5前校验商品存在并OCR比对金额，F5 收银，取消会员，回车生成订单
         alt 订单实收为 0
             Driver-->>Workflow: 不触发打印
         else 订单实收非 0
@@ -92,54 +98,72 @@ sequenceDiagram
 
 | 模块 | 职责 |
 | --- | --- |
-| `order_entry_bot/app.py` | Tkinter 桌面界面，提供文件选择、预览、开始、暂停、继续、停止 |
+| `order_entry_bot/app.py` | Tkinter 桌面界面，提供文件选择、弹窗预览、开始、暂停、继续、停止和进度日志 |
 | `order_entry_bot/cli.py` | 命令行入口，支持 `preview`、`run`、`save-config` |
 | `order_entry_bot/excel_reader.py` | 读取 Excel，按订单号分组商品行，校验字段和金额 |
 | `order_entry_bot/models.py` | 定义订单、商品、结果、状态等数据结构 |
-| `order_entry_bot/workflow.py` | 批量录单状态机，串联订单步骤、失败处理、暂停/停止 |
-| `order_entry_bot/pos_driver/base.py` | POS 驱动接口定义 |
-| `order_entry_bot/pos_driver/dry_run.py` | 本地模拟驱动，用于 macOS 或 Windows 上不操作 POS 的流程验证 |
-| `order_entry_bot/pos_driver/pywinauto_driver.py` | Windows 真实 POS 自动化驱动 |
-| `order_entry_bot/config.py` | 自动化配置、控件文字、fallback 坐标 |
+| `order_entry_bot/workflow.py` | 批量录单状态机，串联订单步骤、失败终止、批次统计 |
+| `order_entry_bot/pos_driver/base.py` | POS 驱动接口定义和关键节点快照结构 |
+| `order_entry_bot/pos_driver/visual_driver.py` | 基于 `pyautogui + opencv` 的真实 POS 自动化驱动 |
+| `order_entry_bot/vision.py` | 多显示器截图、模板匹配、POS 窗口内坐标换算 |
+| `order_entry_bot/ocr.py` | RapidOCR 日期文本识别、日期解析、下拉候选选择 |
+| `order_entry_bot/config.py` | 自动化配置、模板、快捷键、POS 窗口内相对坐标 |
 | `order_entry_bot/result_writer.py` | 输出 `outputs/result.xlsx` |
-| `order_entry_bot/logger.py` | 输出运行日志 |
+| `order_entry_bot/logger.py` | 输出 `logs/YYYY-MM-DD.txt` |
 | `order_entry_bot/screenshots.py` | 失败时截取整屏 |
-| `order_entry_bot/browser_verify.py` | 打开浏览器校验地址，后续补充查询规则 |
-| `tools/inspect_pos.py` | 在 Windows 上导出 POS 控件树，辅助校准控件定位 |
 | `scripts/build_windows.ps1` | Windows 下安装依赖并打包 `.exe` |
 
-## 为什么使用 `order_entry_bot` 这个目录名
+## 多显示器自动化策略
 
-当前目录结构是：
+实际使用中，本软件运行在笔记本主屏，`伯俊智能POS` 运行在外接显示器全屏。驱动需要避免把主屏坐标误用到 POS 上。
 
-```text
-order_entry_bot/
-  app.py
-  workflow.py
-  ...
+```mermaid
+flowchart LR
+    Start["启动录单"] --> FindWindow["按标题查找 POS 窗口"]
+    FindWindow --> Rect["读取 POS 窗口矩形\nleft/top/width/height"]
+    Rect --> Capture["只截取 POS 窗口区域"]
+    Capture --> Match["OpenCV 模板匹配"]
+    Match --> Found{"识别成功?"}
+    Found -->|是| ClickGlobal["使用全局坐标点击\n支持负坐标"]
+    Found -->|否| Fallback["按 POS 窗口内相对坐标兜底"]
+    Fallback --> ClickGlobal
+    ClickGlobal --> Log["记录节点、坐标、置信度"]
 ```
 
-原因：
+注意点：
 
-- `order_entry_bot` 表示 Python 包名，和项目功能对应。
-- 打包、导入、命令行入口都依赖包名，例如 `order_entry_bot.cli:main`。
-- 这种结构比把所有 `.py` 文件直接放在根目录下更清晰，也更适合后续测试和打包。
+- 外接显示器在主屏左侧时，POS 窗口 `left` 可能是负数，代码会保留该坐标。
+- 模板匹配区域默认是 POS 窗口矩形，而不是整个桌面。
+- 坐标兜底基于 POS 窗口左上角加偏移，不基于主屏尺寸。
+- POS 不应跨屏显示，否则窗口截图和坐标换算会不稳定。
 
 ## 真实 POS 自动化策略
 
 ```mermaid
 flowchart LR
-    Step["需要操作 POS 控件"] --> TryUIA["优先按控件文字/UI Automation 查找"]
-    TryUIA --> Found{"找到控件?"}
-    Found -->|是| ClickControl["点击/输入控件"]
-    Found -->|否| Fallback["使用配置中的窗口相对坐标"]
-    Fallback --> Scaled["按当前 POS 窗口大小缩放"]
-    Scaled --> ClickPoint["坐标点击"]
-    ClickControl --> Log["记录日志"]
+    Step["需要操作 POS 控件"] --> TryVision["优先在 POS 窗口区域模板匹配"]
+    TryVision --> Found{"找到控件?"}
+    Found -->|是| ClickMatch["点击模板中心"]
+    Found -->|否| Fallback["使用 POS 窗口内相对坐标"]
+    Fallback --> Scaled["按当前 POS 窗口宽高缩放"]
+    Scaled --> ClickPoint["点击全局坐标"]
+    ClickMatch --> Log["记录日志"]
     ClickPoint --> Log
     Log --> Fail{"失败?"}
-    Fail -->|是| Screenshot["截图并暂停"]
+    Fail -->|是| Screenshot["截图并终止批次"]
     Fail -->|否| Next["继续下一步"]
 ```
 
-这个策略的原因是：录屏显示伯俊 POS 部分控件可识别，但商品表格、全选、数量编辑这类位置可能因 POS 版本或控件实现不同而不稳定。因此真实运行时需要先用 `tools/inspect_pos.py` 导出控件树，再按 Windows 实机情况校准配置。
+## 打包
+
+在 Windows PowerShell 中运行：
+
+```powershell
+.\scripts\build_windows.ps1
+```
+
+产物默认在：
+
+```text
+dist\OrderEntryBot\OrderEntryBot.exe
+```

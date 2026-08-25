@@ -1,3 +1,3 @@
-"""Order entry automation package."""
+"""自动录单自动化包。"""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

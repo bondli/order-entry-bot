@@ -1,0 +1,377 @@
+[
+  {
+    "name": "date_label",
+    "source": "docs/1订单1商品.mp4",
+    "second": 15.0,
+    "box": [
+      0.482,
+      0.1022,
+      0.559,
+      0.1278
+    ],
+    "note": "单据日期标签（不含日期数字，避免逐日失效）",
+    "video": "docs/1订单1商品.mp4",
+    "frame_no": 450,
+    "fps": 30.037617554858933,
+    "frame_count": 1596,
+    "source_frame": "",
+    "template": "assets/templates/date_label.png",
+    "pixel_box": [
+      1388,
+      183,
+      221,
+      47
+    ],
+    "warning": "视频模板仅为初版候选，目标 Windows 外接屏全屏 POS 环境仍需复核。"
+  },
+  {
+    "name": "barcode_input",
+    "source": "docs/1订单1商品.mp4",
+    "second": 15.0,
+    "box": [
+      0.008,
+      0.725,
+      0.21,
+      0.785
+    ],
+    "note": "底部商品搜索/条码输入框候选",
+    "video": "docs/1订单1商品.mp4",
+    "frame_no": 450,
+    "fps": 30.037617554858933,
+    "frame_count": 1596,
+    "source_frame": "",
+    "template": "assets/templates/barcode_input.png",
+    "pixel_box": [
+      23,
+      1305,
+      581,
+      108
+    ],
+    "warning": "视频模板仅为初版候选，目标 Windows 外接屏全屏 POS 环境仍需复核。"
+  },
+  {
+    "name": "select_all",
+    "source": "docs/1订单2商品.mp4",
+    "second": 12.0,
+    "box": [
+      0.0035,
+      0.2,
+      0.0556,
+      0.2278
+    ],
+    "note": "商品列表表头全选复选框+序号文本",
+    "video": "docs/1订单2商品.mp4",
+    "frame_no": 360,
+    "fps": 30.056710775047257,
+    "frame_count": 1059,
+    "source_frame": "",
+    "template": "assets/templates/select_all.png",
+    "pixel_box": [
+      10,
+      360,
+      150,
+      50
+    ],
+    "warning": "视频模板仅为初版候选，目标 Windows 外接屏全屏 POS 环境仍需复核。"
+  },
+  {
+    "name": "item_list_row",
+    "source": "docs/1订单2商品.mp4",
+    "second": 12.0,
+    "box": [
+      0.134,
+      0.2428,
+      0.22,
+      0.2811
+    ],
+    "note": "首行结算类型单元格(----无----)，用于商品录入后校验；空列表时不匹配",
+    "video": "docs/1订单2商品.mp4",
+    "frame_no": 360,
+    "fps": 30.056710775047257,
+    "frame_count": 1059,
+    "source_frame": "",
+    "template": "assets/templates/item_list_row.png",
+    "pixel_box": [
+      385,
+      437,
+      248,
+      68
+    ],
+    "warning": "视频模板仅为初版候选，目标 Windows 外接屏全屏 POS 环境仍需复核。"
+  },
+  {
+    "name": "order_total_amount",
+    "source": "docs/1订单2商品.mp4",
+    "second": 12.0,
+    "box": [
+      0.9028,
+      0.7961,
+      0.9361,
+      0.8422
+    ],
+    "note": "右下角总数量/原金额标签（不含数字，避免随订单金额失效）",
+    "video": "docs/1订单2商品.mp4",
+    "frame_no": 360,
+    "fps": 30.056710775047257,
+    "frame_count": 1059,
+    "source_frame": "",
+    "template": "assets/templates/order_total_amount.png",
+    "pixel_box": [
+      2600,
+      1432,
+      95,
+      83
+    ],
+    "warning": "视频模板仅为初版候选，目标 Windows 外接屏全屏 POS 环境仍需复核。"
+  },
+  {
+    "name": "total_discount",
+    "source": "docs/1订单1商品.mp4",
+    "second": 15.0,
+    "box": [
+      0.46,
+      0.855,
+      0.535,
+      0.94
+    ],
+    "note": "底部总额折扣 F9 按钮候选",
+    "video": "docs/1订单1商品.mp4",
+    "frame_no": 450,
+    "fps": 30.037617554858933,
+    "frame_count": 1596,
+    "source_frame": "",
+    "template": "assets/templates/total_discount.png",
+    "pixel_box": [
+      1324,
+      1539,
+      216,
+      153
+    ],
+    "warning": "视频模板仅为初版候选，目标 Windows 外接屏全屏 POS 环境仍需复核。"
+  },
+  {
+    "name": "batch_discount_dialog",
+    "source": "docs/1订单2商品.mp4",
+    "second": 15.0,
+    "box": [
+      0.4177,
+      0.1478,
+      0.574,
+      0.1656
+    ],
+    "note": "多商品批量改折扣提示文本（您选择了多行明细），用于门控确定按钮点击",
+    "video": "docs/1订单2商品.mp4",
+    "frame_no": 450,
+    "fps": 30.056710775047257,
+    "frame_count": 1059,
+    "source_frame": "",
+    "template": "assets/templates/batch_discount_dialog.png",
+    "pixel_box": [
+      1202,
+      266,
+      451,
+      32
+    ],
+    "warning": "视频模板仅为初版候选，目标 Windows 外接屏全屏 POS 环境仍需复核。"
+  },
+  {
+    "name": "batch_discount_confirm",
+    "source": "docs/1订单2商品.mp4",
+    "second": 18.0,
+    "box": [
+      0.535,
+      0.35,
+      0.61,
+      0.42
+    ],
+    "note": "多商品批量改折扣提示框确定按钮候选",
+    "video": "docs/1订单2商品.mp4",
+    "frame_no": 541,
+    "fps": 30.056710775047257,
+    "frame_count": 1059,
+    "source_frame": "",
+    "template": "assets/templates/batch_discount_confirm.png",
+    "pixel_box": [
+      1540,
+      630,
+      216,
+      126
+    ],
+    "warning": "视频模板仅为初版候选，目标 Windows 外接屏全屏 POS 环境仍需复核。"
+  },
+  {
+    "name": "checkout",
+    "source": "docs/1订单2商品.mp4",
+    "second": 12.0,
+    "box": [
+      0.8226,
+      0.7861,
+      0.8674,
+      0.9167
+    ],
+    "note": "右下角收银/F5文本（不含数量金额数字）",
+    "video": "docs/1订单2商品.mp4",
+    "frame_no": 360,
+    "fps": 30.056710775047257,
+    "frame_count": 1059,
+    "source_frame": "",
+    "template": "assets/templates/checkout.png",
+    "pixel_box": [
+      2369,
+      1414,
+      129,
+      236
+    ],
+    "warning": "视频模板仅为初版候选，目标 Windows 外接屏全屏 POS 环境仍需复核。"
+  },
+  {
+    "name": "special_price_radio",
+    "source": "docs/1订单1商品.mp4",
+    "second": 33.0,
+    "box": [
+      0.335,
+      0.195,
+      0.45,
+      0.245
+    ],
+    "note": "总额折扣弹窗特价选项候选",
+    "video": "docs/1订单1商品.mp4",
+    "frame_no": 991,
+    "fps": 30.037617554858933,
+    "frame_count": 1596,
+    "source_frame": "",
+    "template": "assets/templates/special_price_radio.png",
+    "pixel_box": [
+      964,
+      351,
+      332,
+      90
+    ],
+    "warning": "视频模板仅为初版候选，目标 Windows 外接屏全屏 POS 环境仍需复核。"
+  },
+  {
+    "name": "discount_value_input",
+    "source": "docs/1订单1商品.mp4",
+    "second": 33.0,
+    "box": [
+      0.35,
+      0.205,
+      0.6476,
+      0.24
+    ],
+    "note": "特价标签+金额输入框（点击时输入框为空，以空输入框状态截取）",
+    "video": "docs/1订单1商品.mp4",
+    "frame_no": 991,
+    "fps": 30.037617554858933,
+    "frame_count": 1596,
+    "source_frame": "",
+    "template": "assets/templates/discount_value_input.png",
+    "pixel_box": [
+      1007,
+      369,
+      858,
+      63
+    ],
+    "warning": "视频模板仅为初版候选，目标 Windows 外接屏全屏 POS 环境仍需复核。"
+  },
+  {
+    "name": "discount_confirm",
+    "source": "docs/1订单1商品.mp4",
+    "second": 33.0,
+    "box": [
+      0.545,
+      0.35,
+      0.6,
+      0.415
+    ],
+    "note": "总额折扣弹窗确定按钮候选",
+    "video": "docs/1订单1商品.mp4",
+    "frame_no": 991,
+    "fps": 30.037617554858933,
+    "frame_count": 1596,
+    "source_frame": "",
+    "template": "assets/templates/discount_confirm.png",
+    "pixel_box": [
+      1569,
+      630,
+      159,
+      117
+    ],
+    "warning": "视频模板仅为初版候选，目标 Windows 外接屏全屏 POS 环境仍需复核。"
+  },
+  {
+    "name": "member_cancel",
+    "source": "docs/1订单1商品.mp4",
+    "second": 39.0,
+    "box": [
+      0.648,
+      0.22,
+      0.692,
+      0.265
+    ],
+    "note": "补录 VIP 弹窗取消按钮候选；当前流程优先ESC取消",
+    "video": "docs/1订单1商品.mp4",
+    "frame_no": 1171,
+    "fps": 30.037617554858933,
+    "frame_count": 1596,
+    "source_frame": "",
+    "template": "assets/templates/member_cancel.png",
+    "pixel_box": [
+      1866,
+      396,
+      126,
+      81
+    ],
+    "warning": "视频模板仅为初版候选，目标 Windows 外接屏全屏 POS 环境仍需复核。"
+  },
+  {
+    "name": "cashier_confirm",
+    "source": "docs/1订单1商品.mp4",
+    "second": 42.0,
+    "box": [
+      0.4465,
+      0.0767,
+      0.5615,
+      0.1278
+    ],
+    "note": "收银弹窗标题栏；当前流程优先Enter确认",
+    "video": "docs/1订单1商品.mp4",
+    "frame_no": 1261,
+    "fps": 30.037617554858933,
+    "frame_count": 1596,
+    "source_frame": "",
+    "template": "assets/templates/cashier_confirm.png",
+    "pixel_box": [
+      1285,
+      138,
+      332,
+      92
+    ],
+    "warning": "视频模板仅为初版候选，目标 Windows 外接屏全屏 POS 环境仍需复核。"
+  },
+  {
+    "name": "print_dialog",
+    "source": "docs/1订单1商品.mp4",
+    "second": 44.0,
+    "box": [
+      0.7188,
+      0.7533,
+      0.7514,
+      0.7878
+    ],
+    "note": "收银付款面板重付按钮（付款完成状态）；Windows打印框仍需在实机补截",
+    "video": "docs/1订单1商品.mp4",
+    "frame_no": 1321,
+    "fps": 30.037617554858933,
+    "frame_count": 1596,
+    "source_frame": "",
+    "template": "assets/templates/print_dialog.png",
+    "pixel_box": [
+      2070,
+      1355,
+      94,
+      63
+    ],
+    "warning": "视频模板仅为初版候选，目标 Windows 外接屏全屏 POS 环境仍需复核。"
+  }
+]

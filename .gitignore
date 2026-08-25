@@ -36,7 +36,7 @@ MANIFEST
 pip-log.txt
 pip-delete-this-directory.txt
 
-# Unit test / coverage reports
+# Coverage reports
 htmlcov/
 .tox/
 .nox/
@@ -48,7 +48,6 @@ coverage.xml
 *.cover
 *.py.cover
 .hypothesis/
-.pytest_cache/
 cover/
 
 # Translations
@@ -209,6 +208,10 @@ tempCodeRunnerFile.py
 # PyPI configuration file
 .pypirc
 
+# Runtime outputs
+logs/
+outputs/
+
 # Marimo
 marimo/_static/
 marimo/_lsp/
@@ -216,3 +219,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+.codeflicker/
+.pytest_cache/

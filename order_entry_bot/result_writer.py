@@ -18,8 +18,6 @@ HEADERS = (
     "失败原因",
     "截图路径",
     "是否已触发打印",
-    "是否已校验",
-    "校验结果",
     "开始时间",
     "结束时间",
     "事件",
@@ -27,7 +25,7 @@ HEADERS = (
 
 
 def write_results(results: list[OrderResult], output_dir: str | Path) -> Path:
-    """Write the latest batch results to an operator-readable Excel file."""
+    """将最新批次结果写入操作员可读的 Excel 文件。"""
 
     target_dir = Path(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -52,8 +50,6 @@ def write_results(results: list[OrderResult], output_dir: str | Path) -> Path:
                 result.error,
                 str(result.screenshot_path or ""),
                 "是" if result.print_triggered else "否",
-                "是" if result.verified else "否",
-                result.verify_result,
                 result.started_at.strftime("%Y-%m-%d %H:%M:%S"),
                 result.finished_at.strftime("%Y-%m-%d %H:%M:%S") if result.finished_at else "",
                 "\n".join(result.events),

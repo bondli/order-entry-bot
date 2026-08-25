@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from .browser_verify import BrowserVerifier
 from .config import load_config, save_default_config
 from .driver_factory import create_driver
 from .excel_reader import load_orders
@@ -12,7 +11,7 @@ from .workflow import OrderEntryWorkflow
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Command line entry point used for preview, dry-run, and real POS runs."""
+    """命令行入口，用于预览和实际的 POS 录单运行。"""
 
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -41,13 +40,11 @@ def main(argv: list[str] | None = None) -> int:
         logger.info("读取 Excel: %s，订单 %s，商品行 %s", summary.path, summary.order_count, summary.item_count)
         for warning in summary.warnings:
             logger.warning(warning)
-        driver = create_driver(config, dry_run=args.dry_run)
-        verifier = BrowserVerifier(config.browser_verify_url, logger=logger) if args.verify else None
+        driver = create_driver(config)
         workflow = OrderEntryWorkflow(
             driver=driver,
             output_dir=output_dir,
             screenshot_dir=Path(config.screenshot_dir),
-            verifier=verifier,
             logger=logger,
         )
         results = workflow.run(orders)
@@ -67,12 +64,10 @@ def build_parser() -> argparse.ArgumentParser:
     preview = sub.add_parser("preview", help="读取 Excel 并预览待录订单")
     preview.add_argument("excel", help="订单 Excel 路径")
 
-    run = sub.add_parser("run", help="执行录单流程")
+    run = sub.add_parser("run", help="执行真实 POS 录单流程")
     run.add_argument("excel", help="订单 Excel 路径")
     run.add_argument("--config", help="配置 JSON 路径")
     run.add_argument("--output-dir", help="输出目录")
-    run.add_argument("--dry-run", action="store_true", help="只跑流程，不操作 POS")
-    run.add_argument("--verify", action="store_true", help="录单后打开浏览器校验页面")
 
     save = sub.add_parser("save-config", help="生成默认配置文件")
     save.add_argument("path", help="配置文件输出路径")

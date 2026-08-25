@@ -10,16 +10,16 @@ from openpyxl import load_workbook
 from .models import ImportSummary, Order, OrderItem
 
 
-# Keep the parser strict about column names so malformed exports fail early.
+# 严格校验列名，让格式不正确的导出文件尽早失败。
 REQUIRED_HEADERS = ("订单号", "订单实收", "商品总数", "支付方式", "条码", "数量", "尺码/颜色", "商品实收")
 
 
 class OrderExcelError(ValueError):
-    """Raised when an order workbook cannot be parsed safely."""
+    """当订单工作簿无法安全解析时抛出。"""
 
 
 def load_orders(path: str | Path, sheet_name: str | None = None) -> tuple[list[Order], ImportSummary]:
-    """Read a Bojun order workbook and group item rows into orders."""
+    """读取伯俊订单工作簿，将商品行分组为订单。"""
 
     workbook_path = Path(path).expanduser().resolve()
     if not workbook_path.exists():
@@ -43,9 +43,10 @@ def load_orders(path: str | Path, sheet_name: str | None = None) -> tuple[list[O
     current_payment = ""
     current_first_row = 0
     current_items: list[OrderItem] = []
+    seen_order_nos: dict[str, int] = {}
 
     def flush_current() -> None:
-        """Commit the order accumulated so far when a new order starts."""
+        """封装当前已累积的订单（在新订单开始时调用）。"""
 
         nonlocal current_order_no, current_total, current_expected_count, current_payment, current_first_row, current_items
         if current_order_no is None:
@@ -68,6 +69,7 @@ def load_orders(path: str | Path, sheet_name: str | None = None) -> tuple[list[O
                 source_first_row=current_first_row,
             )
         )
+        seen_order_nos[current_order_no] = current_first_row
 
     for excel_row_number, row in enumerate(ws.iter_rows(min_row=2, values_only=True), start=2):
         if _is_empty_row(row):
@@ -75,15 +77,27 @@ def load_orders(path: str | Path, sheet_name: str | None = None) -> tuple[list[O
 
         raw_order_no = _cell(row, col["订单号"])
         if raw_order_no not in (None, ""):
-            # A non-empty order number starts a new order. Following blank order
-            # cells inherit this value until the next non-empty order number.
-            flush_current()
-            current_order_no = normalize_order_no(raw_order_no)
-            current_total = parse_decimal(_cell(row, col["订单实收"]), "订单实收", excel_row_number)
-            current_expected_count = parse_optional_int(_cell(row, col["商品总数"]), "商品总数", excel_row_number)
-            current_payment = str(_cell(row, col["支付方式"]) or "").strip()
-            current_first_row = excel_row_number
-            current_items = []
+            # 非空订单号表示开始一个新订单。后续空的订单号单元格继承此值，
+            # 直到遇到下一个非空订单号。
+            new_order_no = normalize_order_no(raw_order_no)
+            if not new_order_no:
+                raise OrderExcelError(f"第 {excel_row_number} 行订单号只包含空白字符")
+            if new_order_no != current_order_no:
+                # 当前订单号的连续重复视为续行（部分导出文件每行都填充了订单号）。
+                # 但如果重复出现一个之前已关闭的订单号，则会在 POS 中重复录入，因此拒绝。
+                if new_order_no in seen_order_nos:
+                    first_seen = seen_order_nos[new_order_no]
+                    raise OrderExcelError(
+                        f"订单号 {new_order_no} 重复出现（首次在第 {first_seen} 行，重复在第 {excel_row_number} 行），"
+                        "同一订单重复录入会造成POS重复开单，请检查Excel"
+                    )
+                flush_current()
+                current_order_no = new_order_no
+                current_total = parse_decimal(_cell(row, col["订单实收"]), "订单实收", excel_row_number)
+                current_expected_count = parse_optional_int(_cell(row, col["商品总数"]), "商品总数", excel_row_number)
+                current_payment = str(_cell(row, col["支付方式"]) or "").strip()
+                current_first_row = excel_row_number
+                current_items = []
         elif current_order_no is None:
             raise OrderExcelError(f"第 {excel_row_number} 行缺少订单号，且前面没有可继承的订单")
 
@@ -115,7 +129,7 @@ def load_orders(path: str | Path, sheet_name: str | None = None) -> tuple[list[O
 
 
 def parse_order_date(order_no: str, row_number: int) -> date:
-    """Order date is encoded as the first eight digits of the order number."""
+    """订单日期由订单号的前八位数字编码。"""
 
     value = order_no[:8]
     try:
@@ -133,8 +147,7 @@ def normalize_order_no(value: Any) -> str:
 def normalize_barcode(value: Any, row_number: int) -> str:
     if value in (None, ""):
         raise OrderExcelError(f"第 {row_number} 行缺少条码")
-    # Excel often stores long numeric-looking barcodes as numbers. Convert
-    # integral floats back to plain digits to avoid a trailing ".0".
+    # Excel 经常把长数字条码存储为数值类型。将整数值浮点数转回纯数字，避免末尾的 ".0"。
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
     return str(value).strip()
@@ -172,7 +185,7 @@ def parse_optional_decimal(value: Any, field_name: str, row_number: int) -> Deci
     if value in (None, ""):
         return None
     try:
-        # Money is normalized to two decimal places before it reaches the POS driver.
+        # 金额在进入 POS 驱动前统一归一化到两位小数。
         return Decimal(str(value).strip()).quantize(Decimal("0.01"))
     except (InvalidOperation, AttributeError) as exc:
         raise OrderExcelError(f"第 {row_number} 行 {field_name} 不是有效金额: {value}") from exc

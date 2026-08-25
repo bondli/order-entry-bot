@@ -56,8 +56,6 @@ class OrderResult:
     error: str = ""
     screenshot_path: Path | None = None
     print_triggered: bool = False
-    verified: bool = False
-    verify_result: str = ""
     events: list[str] = field(default_factory=list)
 
 
