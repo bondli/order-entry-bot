@@ -37,8 +37,8 @@ class POSAutomationConfig:
     optional_node_timeout_seconds: float = 2.0
     dialog_detect_timeout_seconds: float = 1.5
     step_delay_seconds: float = 0.2
-    print_key_delay_seconds: float = 0.5
-    item_lookup_wait_seconds: float = 1.0
+    print_key_delay_seconds: float = 3.0
+    item_lookup_wait_seconds: float = 3.0
     pre_checkout_verify: bool = True
     cancel_print_dialog: bool = True
     quantity_update_strategy: str = "repeat_barcode"

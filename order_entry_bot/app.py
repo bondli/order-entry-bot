@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import queue
 import re
 import threading
@@ -13,6 +14,7 @@ from .driver_factory import create_driver
 from .excel_reader import OrderExcelError, load_orders
 from .logger import setup_logging
 from .models import Order, OrderResult, OrderStatus
+from .template_capture import TemplateCaptureDialog
 from .workflow import OrderEntryWorkflow
 
 
@@ -118,6 +120,7 @@ class OrderEntryApp(tk.Tk):
         status.pack(side=tk.RIGHT)
         self.pos_badge = ttk.Label(status, textvariable=self.pos_status_var, style="Connected.TLabel")
         self.pos_badge.pack(side=tk.RIGHT)
+        ttk.Button(status, text="✂ 模板截取", style="Plain.TButton", command=self._open_template_capture).pack(side=tk.RIGHT, padx=(0, 12))
 
     def _build_excel_card(self, parent: ttk.Frame) -> None:
         card = ttk.Frame(parent, style="Card.TFrame", padding=(22, 20, 22, 20))
@@ -234,6 +237,12 @@ class OrderEntryApp(tk.Tk):
         if not self._load_excel_metadata(show_error=True):
             return
         self._show_preview_dialog(self.orders)
+
+    def _open_template_capture(self) -> None:
+        try:
+            TemplateCaptureDialog(self, self)
+        except Exception as exc:
+            messagebox.showerror("打开失败", str(exc))
 
     def _show_preview_dialog(self, orders: list[Order]) -> None:
         dialog = tk.Toplevel(self)
@@ -458,7 +467,32 @@ def _short_status(text: str) -> str:
     return text[:28] + ("..." if len(text) > 28 else "")
 
 
+def _enable_dpi_awareness() -> None:
+    """设为 per-monitor DPI 感知，使窗口坐标与屏幕截图统一为物理像素。
+
+    外接屏常启用 200% 缩放：非 DPI 感知进程的 GetWindowRect 返回逻辑坐标，
+    与 ImageGrab 的物理像素不一致，导致按窗口矩形裁剪时左右/上下错位、缺图。
+    必须在创建 Tk 根窗口之前调用。
+    """
+    # 优先 PER_MONITOR_AWARE（已在本机验证可用），失败再尝试 V2 / 系统级
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return
+    except Exception:
+        pass
+    try:
+        if ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
 def main() -> None:
+    _enable_dpi_awareness()
     app = OrderEntryApp()
     app.mainloop()
 

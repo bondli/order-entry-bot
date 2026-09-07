@@ -25,9 +25,19 @@ $pyinstallerArgs = @(
   "--clean",
   "--name", $Name,
   "--windowed",
+  "--manifest", "scripts/app.manifest",
   "--add-data", "assets;assets",
+  "--collect-submodules", "order_entry_bot",
   "--collect-all", "rapidocr_onnxruntime",
-  "--collect-all", "onnxruntime"
+  "--collect-all", "onnxruntime",
+  "--collect-all", "pyautogui",
+  "--collect-all", "pyscreeze",
+  "--collect-all", "pygetwindow",
+  "--collect-all", "pymsgbox",
+  "--collect-all", "pytweening",
+  "--collect-all", "mouseinfo",
+  "--collect-all", "pyrect",
+  "--collect-all", "pyperclip"
 )
 Get-ChildItem "docs" -File | Where-Object { $_.Extension -ne ".mp4" } | ForEach-Object {
   $pyinstallerArgs += @("--add-data", "docs/$($_.Name);docs")

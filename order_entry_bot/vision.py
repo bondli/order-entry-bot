@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ctypes
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -64,6 +66,46 @@ class MatchResult:
         return self.x + self.width // 2, self.y + self.height // 2
 
 
+def resource_base() -> Path:
+    """返回资源根目录，用于解析相对路径的视觉模板等打包资源。
+
+    PyInstaller onedir 打包后，``--add-data`` 资源位于 ``_internal`` 目录，
+    ``sys._MEIPASS`` 指向该目录；源码运行时回退到当前工作目录（项目根）。
+    """
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        return Path(meipass)
+    return Path.cwd()
+
+
+def user_template_dir() -> Path:
+    """用户可写的模板目录，存放用户从真实 POS 截取的模板。
+
+    放在用户主目录下，跨重新打包保留；模板截取工具写入此处，
+    :func:`resolve_template_file` 优先读取此处。
+    """
+    return Path.home() / "OrderEntryBot" / "templates"
+
+
+def resolve_template_file(template_dir: str | Path, filename: str) -> Path:
+    """解析单个模板文件路径：用户截取的优先，其次打包资源/源码目录。
+
+    这样用户用截取工具替换的模板会覆盖仓库自带的视频模板，无需重新打包。
+    """
+    user_path = user_template_dir() / filename
+    if user_path.exists():
+        return user_path
+    rel = Path(template_dir) / filename
+    bundled = resource_base() / rel
+    if bundled.exists():
+        return bundled
+    cwd_path = Path.cwd() / rel
+    if cwd_path.exists():
+        return cwd_path
+    # 未找到时回退到用户目录路径（便于截取工具写入或提示缺失）
+    return user_path
+
+
 def require_visual_dependencies() -> None:
     missing: list[str] = []
     if pyautogui is None:
@@ -74,26 +116,47 @@ def require_visual_dependencies() -> None:
         raise RuntimeError("缺少视觉自动化依赖: " + ", ".join(missing))
 
 
+def _virtual_screen_origin() -> tuple[int, int]:
+    """虚拟桌面左上角坐标（外接屏在主屏左侧/上方时为负）。
+
+    SM_XVIRTUALSCREEN=76, SM_YVIRTUALSCREEN=77。仅在 Windows 可用，失败回退 (0,0)。
+    """
+    try:
+        user32 = ctypes.windll.user32
+        return int(user32.GetSystemMetrics(76)), int(user32.GetSystemMetrics(77))
+    except Exception:
+        return 0, 0
+
+
 def screenshot_image(region: ScreenRegion | None = None):
     """截取屏幕截图。
 
     在 Windows 多显示器环境下，POS 可能在外部显示器上，其坐标可能为负值。
-    Pillow 的 ImageGrab 配合 `all_screens=True` 能比仅截取主屏幕更好地处理
-    虚拟桌面。
+    若直接给 ImageGrab.grab 传含负坐标的 bbox，部分版本会从主屏 DC 取图，
+    导致负坐标（外接屏）区域为空。因此先截整个虚拟桌面（all_screens=True，
+    不带 bbox 最可靠），再按虚拟桌面原点偏移裁剪到目标区域。
     """
 
     require_visual_dependencies()
-    if region is not None:
-        left, top, width, height = region
-        bbox = (left, top, left + width, top + height)
+    vx, vy = _virtual_screen_origin()
+    if region is None:
         try:
-            return ImageGrab.grab(bbox=bbox, all_screens=True)
-        except TypeError:  # Older Pillow versions do not expose all_screens.
-            return ImageGrab.grab(bbox=bbox)
+            return ImageGrab.grab(all_screens=True)
+        except TypeError:
+            return pyautogui.screenshot()
+    left, top, width, height = region
+    right, bottom = left + width, top + height
     try:
-        return ImageGrab.grab(all_screens=True)
-    except TypeError:
-        return pyautogui.screenshot()
+        full = ImageGrab.grab(all_screens=True)
+    except TypeError:  # 旧版 Pillow 不支持 all_screens，退化为 pyautogui
+        return pyautogui.screenshot(region=(left, top, width, height))
+    cx0 = max(0, min(left - vx, full.width))
+    cy0 = max(0, min(top - vy, full.height))
+    cx1 = max(0, min(right - vx, full.width))
+    cy1 = max(0, min(bottom - vy, full.height))
+    if cx1 <= cx0 or cy1 <= cy0:
+        return full
+    return full.crop((cx0, cy0, cx1, cy1))
 
 
 def find_template(
@@ -154,9 +217,7 @@ def wait_template(
     deadline = time.monotonic() + timeout_seconds
     last = MatchResult(name=name, found=False, message="尚未开始匹配")
     while time.monotonic() < deadline:
-        path = Path(template.path)
-        if not path.is_absolute():
-            path = Path(template_dir) / template.path
+        path = resolve_template_file(template_dir, template.path)
         region = combine_regions(base_region, template.region)
         last = find_template(name, path, template.threshold or default_threshold, region)
         if last.found:

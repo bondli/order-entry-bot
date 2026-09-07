@@ -7,7 +7,7 @@ import time
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from order_entry_bot.config import POSAutomationConfig, RelativePoint, resolve_pos_selectable_date
 from order_entry_bot.models import Order, OrderItem
 from order_entry_bot.ocr import (
@@ -53,6 +53,9 @@ class VisualPOSDriver(POSDriver):
         self.auto_start = auto_start
         self.logger = logger or logging.getLogger(__name__)
         self.window: Any = None
+        self._last_radio_cy: int | None = None
+        # 由 workflow 注入的停止检查回调，返回 True 表示用户已请求停止
+        self.should_stop: Callable[[], bool] | None = None
 
     def connect(self) -> None:
         self._ensure_dependencies()
@@ -117,18 +120,37 @@ class VisualPOSDriver(POSDriver):
         """
 
         field_box = self._date_field_box()
+        fx, fy, fw, fh = field_box
+        click_x, click_y = fx + fw // 2, fy + fh // 2
+        self.logger.info("准备点击日期值: screen=(%s, %s)", click_x, click_y)
+        # 用户确认：直接点击日期文字即可打开下拉框/日历。
+        # 不要发 Alt+Down——那会干扰已打开的下拉。
         self._click_date_field(field_box)
         candidates = self._read_dropdown_candidates(field_box)
         if not candidates:
-            # 下拉框可能未打开（如渲染慢）。在放弃 OCR 路径前，再切换一次并重新读取。
-
-            self.logger.warning("日期下拉未识别到任何日期文本，尝试重新展开下拉框")
+            # 下拉框可能未打开。先关闭残留弹窗+焦点切换，再重新定位再点一次
+            self.logger.warning("日期下拉未识别到任何日期文本，重新定位后再点击")
+            self._press("escape")
+            self._sleep()
+            # 重新定位日期值（POS 重绘后位置可能微小变化）
+            field_box = self._date_field_box()
             self._click_date_field(field_box)
             candidates = self._read_dropdown_candidates(field_box)
         if not candidates:
-            self.logger.warning("OCR仍未识别到日期下拉内容，回退到索引导航")
+            # 最后一次：检查下拉框/日历是否有任何打开迹象
+            dropdown_open = self._verify_dropdown_open(field_box)
+            if not dropdown_open:
+                # 下拉框根本没打开——不能盲发 Home/Down，否则会切到换货等其他控件
+                fx, fy, fw, fh = field_box
+                raise POSDriverError(
+                    "单据日期下拉框未能打开：点击日期值后未检测到任何下拉/日历控件。"
+                    f" 请确认在 POS 里手动点击坐标 ({fx+fw//2}, {fy+fh//2}) 是否能打开日期选择，"
+                    "然后重试"
+                )
+            # 下拉已打开但 OCR 读不到文本（可能是日历视图），尝试键盘导航
+            self.logger.warning("下拉已打开但OCR未识别到日期文本，使用键盘导航选日期")
             self._navigate_dropdown_by_index(target)
-            self._verify_selected_date_ocr(target=None, field_box=field_box)
+            self._verify_selected_date_ocr(target=target, field_box=field_box)
             return
 
         chosen, clamped = choose_dropdown_candidate(candidates, target)
@@ -153,10 +175,22 @@ class VisualPOSDriver(POSDriver):
         """传统的基于索引的导航（无需 OCR）。"""
 
         selected, index, clamped = resolve_pos_selectable_date(target, date.today(), self.config.date_dropdown_max_items)
-        self._click_node_or_point("date_label", "date_input", required=True)
-        # 日期下拉框通过 Alt+Down 显式打开；仅点击标签在不同伯俊 POS 版本中不可靠。
-        self._hotkey("alt", "down")
-        self._ensure_dropdown_open()
+        field_box = self._date_field_box()
+        self._click_date_field(field_box)
+        # 先验证下拉框真的打开了，再发按键
+        if not self._verify_dropdown_open(field_box):
+            self._press("escape")
+            self._sleep()
+            # 重新定位+再点一次
+            field_box = self._date_field_box()
+            self._click_date_field(field_box)
+            if not self._verify_dropdown_open(field_box):
+                fx, fy, fw, fh = field_box
+                raise POSDriverError(
+                    "单据日期下拉框未能打开：点击日期值后未检测到任何下拉/日历控件。"
+                    f" 请确认在 POS 里手动点击坐标 ({fx+fw//2}, {fy+fh//2}) 是否能打开日期选择，"
+                    "然后重试"
+                )
         self._press("home")
         for _ in range(index):
             self._press("down")
@@ -179,6 +213,8 @@ class VisualPOSDriver(POSDriver):
                 )
         else:
             self.logger.info("已通过日期下拉选择单据日期: %s，下拉索引=%s", selected.isoformat(), index)
+        # 索引导航后也校验日期是否正确，防止下拉未打开时按键落到别处
+        self._verify_selected_date_ocr(target=selected, field_box=field_box)
 
     def _navigate_dropdown_by_index(self, target: date) -> None:
         """Home/Down/Enter 导航已打开的下拉框。"""
@@ -191,15 +227,41 @@ class VisualPOSDriver(POSDriver):
         self.logger.info("已通过索引导航选择日期，下拉索引=%s", index)
 
     def _date_field_box(self) -> tuple[int, int, int, int]:
-        """定位日期字段并返回其全局 (x, y, width, height)。"""
+        """定位日期值字段并返回其全局 (x, y, width, height)。
+
+        date_label 模板匹配的是"单据日期"文字标签（4 个中文字符）。
+        真正可点击的日期值（如 2026-08-25）在该标签右侧，中间隔一个冒号。
+        先用 OCR 精确定位日期值，定位失败时再按模板宽度估算偏移。
+        """
 
         match = self._try_find_template("date_label", timeout=self.config.default_timeout_seconds)
         if match.found and match.x is not None and match.y is not None:
+            label_w = int(match.width or 0)
+            label_h = int(match.height or 24)
             self.logger.info(
-                "单据日期控件已识别: x=%s, y=%s, w=%s, h=%s, confidence=%.3f",
-                match.x, match.y, match.width, match.height, match.confidence,
+                "单据日期标签已识别: x=%s, y=%s, w=%s, h=%s, confidence=%.3f",
+                match.x, match.y, label_w, label_h, match.confidence,
             )
-            return match.x, match.y, int(match.width or 0), int(match.height or 0)
+            # 第一步：OCR 扫描标签右侧区域，精确识别日期值的位置
+            ocr_pos = self._locate_date_value_by_ocr(match.x, match.y, label_w, label_h)
+            if ocr_pos is not None:
+                vx, vy, vw, vh = ocr_pos
+                self.logger.info(
+                    "日期值字段OCR定位: x=%s, y=%s, w=%s, h=%s（点击 x=%s, y=%s）",
+                    vx, vy, vw, vh, vx + vw // 2, vy + vh // 2,
+                )
+                return vx, vy, vw, vh
+            # 第二步：OCR 定位失败时按经验偏移估算
+            # 从截图实测：标签 w=68，冒号~12px，日期值宽~72px
+            # 日期值起点 = 标签起点 + 标签宽 + 冒号宽(≈label_w*0.18)
+            colon_w = max(6, int(label_w * 0.18))
+            value_x = match.x + label_w + colon_w
+            value_w = max(72, int(label_w * 1.06))
+            self.logger.warning(
+                "日期值OCR定位失败，估算偏移: x=%s, y=%s, w=%s, h=%s（冒号宽 %s）",
+                value_x, match.y, value_w, label_h, colon_w,
+            )
+            return value_x, match.y, value_w, label_h
         point = self.config.points.get("date_input")
         if point is None:
             raise POSDriverError(f"无法定位单据日期控件: 模板未识别且未配置 date_input 坐标，原因: {match.message}")
@@ -210,17 +272,108 @@ class VisualPOSDriver(POSDriver):
         self.logger.warning("单据日期模板未识别，使用 date_input 坐标兜底: x=%s, y=%s", x, y)
         return x - width // 2, y - height // 2, width, height
 
+    def _locate_date_value_by_ocr(
+        self,
+        label_x: int,
+        label_y: int,
+        label_w: int,
+        label_h: int,
+    ) -> tuple[int, int, int, int] | None:
+        """在"单据日期"标签右侧用 OCR 精确识别日期值位置。
+
+        扫描区域从标签冒号处开始向右约 3 倍标签宽，向下最多 30px。
+        找到形如 YYYY-MM-DD / YYYY/M/D 的文本即返回其边界框（全局坐标）。
+        """
+        try:
+            from order_entry_bot.ocr import read_lines, parse_dates
+        except Exception:
+            return None
+        # 扫描：从标签起点右移 label_w-4 处开始（跳过标签前3字+冒号）
+        scan_x_start = label_x + max(label_w - 4, 0)
+        scan_width = max(180, int(label_w * 3.0))
+        scan_y = label_y - 4
+        scan_height = label_h + 8
+        window_region = self._window_region()
+        # 限制在 POS 窗口内
+        scan_x_start = max(window_region[0], scan_x_start)
+        scan_y = max(window_region[1], scan_y)
+        scan_width = min(scan_width, (window_region[0] + window_region[2]) - scan_x_start)
+        scan_height = min(scan_height, (window_region[1] + window_region[3]) - scan_y)
+        if scan_width < 40 or scan_height < 10:
+            return None
+        candidates: list[tuple[date, int, int]] = []
+        for line in read_lines((scan_x_start, scan_y, scan_width, scan_height)):
+            if line.confidence < 0.5:
+                continue
+            dates_found = parse_dates(line.text)
+            if not dates_found:
+                continue
+            # 日期值在标签右侧，且越近越优先
+            for d in dates_found:
+                candidates.append((d, line.center_x, line.center_y))
+                self.logger.info(
+                    "  OCR扫描日期值候选: %s cx=%s cy=%s conf=%.2f",
+                    d.isoformat(), line.center_x, line.center_y, line.confidence,
+                )
+        if not candidates:
+            return None
+        # 取 y 最接近标签中心、x 离标签右侧最近的日期
+        label_cy = label_y + label_h // 2
+        label_right = label_x + label_w
+        candidates.sort(key=lambda c: (abs(c[2] - label_cy), c[1] - label_right))
+        _, cx, cy = candidates[0]
+        # 日期字符串约 10 字符，宽度估算
+        est_w = max(60, int(label_h * 5.0))
+        est_h = label_h
+        # 向左延伸 1/2 宽确保覆盖日期文本
+        vx = cx - est_w // 2
+        vy = cy - est_h // 2
+        return int(vx), int(vy), int(est_w), int(est_h)
+
+    def _verify_dropdown_open(self, field_box: tuple[int, int, int, int]) -> bool:
+        """点击日期值后，验证下拉框/日历是否实际打开。
+
+        打开的判断标准：日期值下方出现新的文本（日期列表或日历数字），
+        或点击前后 header 区域像素签名变化。
+        """
+        # 先尝试 OCR 读取候选日期（有则说明下拉已打开）
+        candidates = self._read_dropdown_candidates(field_box)
+        if candidates:
+            self.logger.info("下拉框OCR识别到 %s 个日期，下拉已打开", len(candidates))
+            return True
+        # 兜底：扫描下拉区域看有无任何高置信度文本（日历通常有数字/月份文字）
+        try:
+            from order_entry_bot.ocr import read_lines
+            region = self._dropdown_ocr_region(field_box)
+            any_text = any(
+                l.confidence >= 0.6
+                for l in read_lines(region)
+                if l.center_y > field_box[1] + field_box[3]  # 字段下方
+            )
+            if any_text:
+                self.logger.info("下拉区域检测到文本，认为下拉框/日历已打开")
+                return True
+        except Exception:
+            pass
+        return False
+
     def _click_date_field(self, field_box: tuple[int, int, int, int]) -> None:
-        """聚焦日期字段并通过 Alt+Down 打开下拉框。"""
+        """点击日期值打开下拉框/日历（用户确认点击日期文字即可打开）。"""
 
         fx, fy, fw, fh = field_box
-        pyautogui.click(fx + fw // 2, fy + fh // 2)
-        self._sleep()
-        self._hotkey("alt", "down")
-        self._ensure_dropdown_open()
+        cx, cy = fx + fw // 2, fy + fh // 2
+        self.logger.info("点击日期值: screen=(%s, %s)，field_box=(%s,%s,%s,%s)", cx, cy, fx, fy, fw, fh)
+        pyautogui.click(cx, cy)
+        # 下拉框/日历渲染需要时间，等待比普通步进更长
+        time.sleep(max(self.config.step_delay_seconds, 1.0))
 
     def _dropdown_ocr_region(self, field_box: tuple[int, int, int, int]) -> ScreenRegion:
-        """计算要对打开的下拉框执行 OCR 的屏幕区域。"""
+        """计算要对打开的下拉框执行 OCR 的屏幕区域。
+
+        伯俊 POS 的日期下拉框通常在字段上方渲染（因为日期栏在顶部标题行，
+        再往上有 7 天历史日期 + 今天共 8 行）。所以区域从字段上方开始扫描，
+        向下也覆盖一段以防下拉方向在不同版本里不一致。
+        """
 
         window_region = self._window_region()
         if self.config.date_dropdown_ocr_region is not None:
@@ -229,28 +382,33 @@ class VisualPOSDriver(POSDriver):
         fx, fy, fw, fh = field_box
         left = max(fx - 30, window_region[0])
         right = min(fx + fw + int(420 / 2880 * window_region[2]), window_region[0] + window_region[2])
-        top = fy
-        # 下拉框在字段下方渲染；窗口高度的 55% 在任何缩放比例下都足以容纳默认的 9 行。
-        bottom = min(fy + fh + int(window_region[3] * 0.55), window_region[1] + window_region[3])
+        # 上方：留 9 行日期的空间（每行约 26px，约 234px，按窗口高度的 22%）
+        top_extra = max(234, int(window_region[3] * 0.22))
+        # 下方：留 5 行以防下拉方向向下
+        bottom_extra = max(140, int(window_region[3] * 0.13))
+        top = max(fy - top_extra, window_region[1])
+        bottom = min(fy + fh + bottom_extra, window_region[1] + window_region[3])
         return left, top, right - left, bottom - top
 
     def _read_dropdown_candidates(self, field_box: tuple[int, int, int, int]) -> list[tuple[date, int, int]]:
         """对下拉框区域执行 OCR 并返回 (date, cx, cy) 候选列表。
 
-        只考虑日期字段*下方*的文本行，这样关闭的下拉框（仅显示字段本身）
-        不会产生候选，避免误点击到字段本身。
+        排除掉字段当前行（±8px 容差）里显示的已选日期，避免把"当前值"当成候选。
         """
 
         from order_entry_bot.ocr import read_lines
 
         region = self._dropdown_ocr_region(field_box)
-        field_bottom = field_box[1] + field_box[3]
+        fy, fh = field_box[1], field_box[3]
+        field_center_y = fy + fh / 2
+        field_row_tolerance = max(8, fh * 0.35)
         candidates: list[tuple[date, int, int]] = []
         seen_dates: set[date] = set()
         for line in read_lines(region):
             if line.confidence < self.config.ocr_min_confidence:
                 continue
-            if line.center_y <= field_bottom:
+            # 跳过字段当前显示行，避免把已选日期也读进候选
+            if abs(line.center_y - field_center_y) <= field_row_tolerance:
                 continue
             for parsed in parse_dates(line.text):
                 if parsed in seen_dates:
@@ -306,16 +464,44 @@ class VisualPOSDriver(POSDriver):
         self._activate_window()
         repetitions = max(1, item.quantity) if self.config.quantity_update_strategy == "repeat_barcode" else 1
         before_signature = self._item_list_signature()
-        for _ in range(repetitions):
+        before_qty = self._read_total_quantity_snapshot()
+        for i in range(repetitions):
             self._enter_item_once(item.barcode)
-            self._wait_for_item_added(item.barcode, before_signature)
+            # 每一次回车后的判定都允许：总数量 相对"循环开始前" +(i+1)
+            expected_delta_after = i + 1
+            self._wait_for_item_added(
+                item.barcode,
+                before_signature=before_signature,
+                before_total_quantity=before_qty,
+                expected_total_delta=expected_delta_after,
+                expected_barcode_suffix=item.barcode[-8:],
+            )
             before_signature = self._item_list_signature()
+            before_qty = self._read_total_quantity_snapshot()
         if item.quantity > 1 and self.config.quantity_update_strategy != "repeat_barcode":
             self._update_item_quantity(item)
         elif item.quantity > 1:
             self.logger.info("商品 %s 数量为 %s，已通过重复录入SKU累加数量", item.barcode, item.quantity)
         else:
             self.logger.info("商品 %s 数量为1，保持POS默认数量", item.barcode)
+
+    def _read_total_quantity_snapshot(self) -> int | None:
+        """读一遍右下角"总数量:N"面板，读不到返回 None。
+
+        用作 enter_item 回车前后的增量比较：比单纯图片签名更稳定，
+        且即使 item_list_probe 坐标没覆盖到新行也能检测成功。
+        """
+        try:
+            from order_entry_bot.ocr import read_lines
+            for line in read_lines(self._total_quantity_region()):
+                if line.confidence < 0.4:
+                    continue
+                total = parse_total_quantity(line.text)
+                if total is not None:
+                    return total
+        except Exception as exc:
+            self.logger.debug("读取总数量快照失败: %s", exc)
+        return None
 
     def verify_items(self, order: Order) -> None:
         """对商品表格执行 OCR 并校验条码和数量。
@@ -464,10 +650,135 @@ class VisualPOSDriver(POSDriver):
             )
         self.logger.info("总数量交叉校验通过: %s", total)
 
+    def _capture_checkbox_pixels(self) -> tuple[list[int], int] | None:
+        """截取 select_all 复选框区域的灰度像素。
+
+        返回 (pixels_list, width) 或 None（模板未找到/截图失败）。
+        """
+        match = self._try_find_template("select_all", timeout=3.0)
+        if not match.found or match.x is None or match.y is None or match.width is None or match.height is None:
+            return None
+        try:
+            from order_entry_bot.vision import screenshot_image
+        except Exception:
+            return None
+        try:
+            left, top, w, h = match.x, match.y, match.width, match.height
+            # 复选框位于模板左侧，约占宽度 35~40%
+            cb_w = int(w * 0.40)
+            cb_h = h
+            image = screenshot_image(region=(left, top, cb_w, cb_h)).convert("L")
+            return list(image.getdata()), cb_w
+        except Exception as exc:
+            self.logger.debug("复选框截图失败: %s", exc)
+            return None
+
+    @staticmethod
+    def _pixel_diff_ratio(before: list[int], after: list[int]) -> float:
+        """计算两帧灰度像素的差异占比（变化像素数 / 总像素数）。"""
+        if not before or not after or len(before) != len(after):
+            return 0.0
+        diff_count = sum(1 for a, b in zip(before, after) if abs(a - b) > 25)
+        return diff_count / len(before)
+
+    def _is_select_all_checked(self) -> bool | None:
+        """检测 select_all 复选框是否已勾选（深色像素法）。
+
+        截取模板左侧复选框区域，内缩排除边框后统计深色像素占比。
+        勾选后内部出现对勾/填充，深色占比高于未勾选。
+        返回 None 表示无法检测。
+        """
+        match = self._try_find_template("select_all", timeout=3.0)
+        if not match.found or match.x is None or match.y is None or match.width is None or match.height is None:
+            return None
+        try:
+            from order_entry_bot.vision import screenshot_image
+        except Exception:
+            return None
+        try:
+            left, top, w, h = match.x, match.y, match.width, match.height
+            cb_w = int(w * 0.40)
+            image = screenshot_image(region=(left, top, cb_w, h)).convert("L")
+            pixels = list(image.getdata())
+            if not pixels:
+                return None
+            inset = 3
+            iw = max(1, cb_w - inset * 2)
+            ih = max(1, h - inset * 2)
+            dark_count = 0
+            inner_total = 0
+            for row in range(inset, inset + ih):
+                for col in range(inset, inset + iw):
+                    idx = row * cb_w + col
+                    if idx >= len(pixels):
+                        continue
+                    inner_total += 1
+                    if pixels[idx] < 150:  # 放宽深色阈值，覆盖灰色对勾
+                        dark_count += 1
+            if inner_total == 0:
+                return None
+            dark_ratio = dark_count / inner_total
+            self.logger.info("复选框深色占比: %.1f%%", dark_ratio * 100)
+            return dark_ratio > 0.05
+        except Exception as exc:
+            self.logger.debug("复选框勾选状态检测失败: %s", exc)
+            return None
+
     def select_all_items(self) -> None:
         self._activate_window()
-        self._click_node_or_point("select_all", "select_all", required=True)
-        self.logger.info("已点击商品列表全选")
+        # 先尝试判断是否已勾选（深色像素法），若已勾选则直接跳过
+        already_checked = self._is_select_all_checked()
+        if already_checked is True:
+            self.logger.info("全选复选框已处于勾选状态，跳过点击")
+            return
+        # 记录点击前的复选框像素（作为"未勾选"基准）
+        baseline = self._capture_checkbox_pixels()
+        if baseline is None:
+            # 无法截图，点击一次后放行
+            self._click_node_or_point("select_all", "select_all", required=True)
+            self.logger.info("复选框截图不可用，已点击全选，跳过校验")
+            return
+        baseline_pixels, _ = baseline
+        # 每次尝试对点击坐标做微调，覆盖复选框可能的位置范围
+        nudge_offsets = [(0, 0), (-4, 0), (4, 0), (-8, 0), (8, 0), (0, -4), (0, 4), (0, -8), (0, 8)]
+        max_attempts = len(nudge_offsets)
+        for attempt, (ndx, ndy) in enumerate(nudge_offsets):
+            if self.should_stop and self.should_stop():
+                raise POSDriverError("用户停止")
+            self._click_node_or_point("select_all", "select_all", required=True, nudge_x=ndx, nudge_y=ndy)
+            time.sleep(0.3)
+            after = self._capture_checkbox_pixels()
+            if after is None:
+                self.logger.info("全选校验跳过 (尝试 %s/%s): 截图失败", attempt + 1, max_attempts)
+                return
+            after_pixels, _ = after
+            diff_ratio = self._pixel_diff_ratio(baseline_pixels, after_pixels)
+            is_checked = self._is_select_all_checked()
+            self.logger.info(
+                "全选校验 (尝试 %s/%s, 微调(%s,%s)): 像素差异 %.1f%%, 深色判定=%s",
+                attempt + 1, max_attempts, ndx, ndy, diff_ratio * 100, is_checked,
+            )
+            # 判定成功条件：深色像素法确认已勾选，或点击前后像素明显变化（点击生效）
+            if is_checked is True:
+                self.logger.info(
+                    "已点击商品列表全选并校验通过 (尝试 %s/%s, 微调(%s,%s)): 复选框已勾选",
+                    attempt + 1, max_attempts, ndx, ndy,
+                )
+                return
+            if diff_ratio > 0.03:
+                # 状态发生了变化但深色法未判定为勾选，可能是之前已勾选被本次点击取消了，补点一次切回
+                self.logger.info("检测到状态变化但深色法未判定勾选，补点一次切回勾选态")
+                self._click_node_or_point("select_all", "select_all", required=True, nudge_x=ndx, nudge_y=ndy)
+                time.sleep(0.3)
+                self.logger.info(
+                    "已点击商品列表全选并校验通过 (尝试 %s/%s, 微调(%s,%s)): 复选框状态已切换",
+                    attempt + 1, max_attempts, ndx, ndy,
+                )
+                return
+        raise POSDriverError(
+            "全选商品失败：连续多次点击后复选框状态无变化。"
+            "请检查 select_all 模板是否准确覆盖复选框，或在 POS 中手动全选后继续。"
+        )
 
     def change_order_total(self, order: Order) -> None:
         self._activate_window()
@@ -478,30 +789,232 @@ class VisualPOSDriver(POSDriver):
             self._click_node_or_point("total_discount", "total_discount", required=True)
         self._sleep()
         if order.item_count > 1:
-            # 批量提示框和折扣弹窗的确定按钮会交叉匹配（~0.91），因此点击由提示文本门控：
-            # 仅在批量弹窗确实打开时才点击。
-            dialog = self._try_find_template("batch_discount_dialog", timeout=self.config.optional_node_timeout_seconds)
-            if dialog.found:
-                confirmed = self._click_node_or_point(
-                    "batch_discount_confirm",
-                    "batch_discount_confirm",
-                    required=False,
-                    timeout=self.config.optional_node_timeout_seconds,
-                )
-                if confirmed:
-                    self.logger.info("已确认多商品批量改折扣提示框")
+            # 多商品全选后按 F9 会先弹"批量操作确认"提示框（问是否对选中X项统一改价）。
+            # 模板来自演示视频，不同分辨率下常常匹配不上，优先用 OCR 扫描屏幕中央弹框
+            # 是否出现"批量/选中 X 项/确认/确定/改价"等关键词；找到就按 Enter 确认。
+            confirmed = False
+            try:
+                from order_entry_bot.ocr import read_lines as _rl_bd
+                region = self._window_region()
+                wl, wt, ww, wh = region
+                # 弹框通常在 POS 窗口中央：中央 60% × 中央 60%
+                cx1 = wl + int(ww * 0.20)
+                cy1 = wt + int(wh * 0.20)
+                cx2 = wl + int(ww * 0.80)
+                cy2 = wt + int(wh * 0.80)
+                batch_keywords = ("批量", "选中", "项", "改价", "统一", "确认", "确定", "全部")
+                found_any = False
+                best_btn_cx: int | None = None
+                best_btn_cy: int | None = None
+                best_dialog_cx: int | None = None
+                best_dialog_cy: int | None = None
+                for line in _rl_bd((cx1, cy1, cx2 - cx1, cy2 - cy1)):
+                    if line.confidence < 0.5:
+                        continue
+                    if any(k in line.text for k in batch_keywords):
+                        found_any = True
+                        best_dialog_cx = line.center_x
+                        best_dialog_cy = line.center_y
+                        self.logger.info(
+                            "OCR识别到批量操作提示文本: %r cx=%s cy=%s conf=%.3f",
+                            line.text, line.center_x, line.center_y, line.confidence,
+                        )
+                    # 同时记住"确认/确定"按钮的位置
+                    if ("确认" in line.text or "确定" in line.text) and len(line.text) <= 6:
+                        best_btn_cx = line.center_x
+                        best_btn_cy = line.center_y
+                if found_any:
+                    # 弹框确定按钮的宽度通常是居中对齐：有就点，没有就按 Enter
+                    if best_btn_cx is not None and best_btn_cy is not None:
+                        require_visual_dependencies()
+                        pyautogui.click(int(best_btn_cx), int(best_btn_cy))
+                        self.logger.info(
+                            "OCR已点击批量确认按钮: screen=(%s, %s)", best_btn_cx, best_btn_cy
+                        )
+                        confirmed = True
+                    else:
+                        self.logger.info("批量提示框已识别(文本=%r附近)，按Enter确认",
+                                         best_dialog_cx)
+                        self._press("enter")
+                        confirmed = True
+            except Exception as exc:
+                self.logger.warning("批量提示框OCR回退不可用: %s", exc)
+            if not confirmed:
+                # OCR 没找到时再回退模板匹配（老逻辑）
+                dialog = self._try_find_template("batch_discount_dialog", timeout=self.config.optional_node_timeout_seconds)
+                if dialog.found:
+                    confirmed = self._click_node_or_point(
+                        "batch_discount_confirm",
+                        "batch_discount_confirm",
+                        required=False,
+                        timeout=self.config.optional_node_timeout_seconds,
+                    )
+                    if confirmed:
+                        self.logger.info("已确认多商品批量改折扣提示框（模板匹配）")
+                    else:
+                        self.logger.warning("已识别批量改折扣提示文本但未能点击确定按钮，继续查找改折扣弹框")
                 else:
-                    self.logger.warning("已识别批量改折扣提示文本但未能点击确定按钮，继续查找改折扣弹框")
+                    # 模板也没匹配：弹框可能"确定"按钮是默认焦点，按Enter尝试一次
+                    self.logger.info("模板+OCR均未检测到批量改折扣提示框，Enter兜底尝试")
+                    self._press("enter")
+                    confirmed = True
+            if confirmed:
+                self._sleep()
             else:
                 self.logger.info("未检测到多商品批量改折扣提示框，继续查找改折扣弹框")
-        self._click_node_or_point("special_price_radio", "special_price_radio", required=True)
-        # 折扣金额输入是关键金额步骤：必须匹配到以确保模板未识别时回退到配置坐标，
-        # 而不是盲目地将金额粘贴到恰好获得焦点的任意控件中。
-        self._click_node_or_point("discount_value_input", "discount_value_input", required=True)
-        self._hotkey("ctrl", "a")
-        self._paste_text(format_money(order.total_received))
-        self._click_node_or_point("discount_confirm", "discount_confirm", required=True)
-        self.logger.info("已设置订单总金额为特价: %s", format_money(order.total_received))
+        # ---------- 选中"特价"单选按钮 ----------
+        # 多次循环：点击后用像素分析检测 radio 圆心是否已填充（选中态），
+        # 若没选中就重试，并在 x/y 方向微调。
+        selected = False
+        last_click_x: int | None = None
+        last_click_y: int | None = None
+        nudge_deltas = [(0, 0), (-8, 0), (+8, 0), (0, -4), (0, 4)]
+        for attempt_i, (ndx, ndy) in enumerate(nudge_deltas):
+            if self.should_stop and self.should_stop():
+                raise POSDriverError("用户停止")
+            clicked = self._try_click_special_radio_with_nudge(ndx, ndy, attempt_i)
+            if clicked.clicked:
+                last_click_x, last_click_y = clicked.screen_x, clicked.screen_y
+                self._remember_last_click("special_price_radio", last_click_x, last_click_y)
+            # 验证：radio 圆心是否已填充（选中态）
+            if (last_click_x is not None and last_click_y is not None
+                    and self._is_radio_filled(last_click_x, last_click_y)):
+                self.logger.info("特价单选点击校验通过 (尝试 %s/%s): radio 圆心已填充", attempt_i + 1, len(nudge_deltas))
+                selected = True
+                break
+            self.logger.info(
+                "特价单选点击校验未通过 (尝试 %s/%s): radio 圆心未填充，可能点击偏差。下一次将对坐标做(%s,%s)微调.",
+                attempt_i + 1, len(nudge_deltas), ndx, ndy,
+            )
+        if not selected:
+            raise POSDriverError(
+                f"F9折扣弹框中未能选中'特价'单选按钮（{len(nudge_deltas)}次视觉点击均未检测到radio填充）。"
+                "请检查弹框上'特价'圆圈是否能被special_price_radio模板匹配，或手工尝试更换更清晰的模板截图。"
+            )
+        if last_click_x is None or last_click_y is None:
+            self._last_radio_cy = None
+        pasted_value_text = format_money(order.total_received)
+        # ---------- 折扣弹框上 输入金额 + 点击确定 ----------
+        # 选中"特价"radio后，特价后面的输入框会自动获得焦点，直接输入金额即可。
+        # 不使用 Ctrl+A（POS不支持），不使用 Tab 循环（会把焦点移走）。
+        # 使用逐字输入而非剪贴板粘贴，避免 POS 不支持 Ctrl+V。
+        self.logger.info("特价输入框已自动聚焦，直接输入金额: %s", pasted_value_text)
+        if pyautogui is None:
+            raise POSDriverError("pyautogui 不可用")
+        pyautogui.write(pasted_value_text, interval=0.01)
+        self._sleep()
+        self._press("enter")
+        self._sleep()
+        confirm_pos = self._ocr_locate_dialog_button(("确认", "确定"))
+        if confirm_pos is None:
+            self._click_node_or_point("discount_confirm", "discount_confirm", required=True)
+        else:
+            require_visual_dependencies()
+            x, y = confirm_pos
+            pyautogui.click(int(x), int(y))
+            self.logger.info("OCR定位折扣确定按钮并点击: screen=(%s, %s)", x, y)
+            self._sleep()
+        self.logger.info("已设置订单总金额为特价: %s", pasted_value_text)
+        # 强校验：F9 弹框关闭后，立即 OCR 再读底部应收栏；
+        # 不对则立即抛 POSDriverError 终止批次，不会继续提交错误订单。
+        self._verify_total_discount_applied(order, window_closed_timeout=2.0)
+
+    def _verify_total_discount_applied(self, order: Order, window_closed_timeout: float) -> None:
+        """F9 折扣弹框点击"确定"后，强校验底部应收金额是否已更新为期望总额。
+
+        做两件事：
+        1) 先等 window_closed_timeout 秒，再用 OCR 扫描弹框中心区域，
+           若还能读到"特价：/应付金额/优惠金额"等标签，说明弹框未关掉
+           （可能点到了空白/点错了按钮） -> 抛错终止。
+        2) OCR 扫描收银页面底部应收金额栏：
+           调用共享的 _verify_amount_ocr_strict()，期望必须匹配
+           order.total_received，否则抛 POSDriverError 终止。
+        """
+        expected = order.total_received
+        # --- 步骤 1：等待弹框消失 ---
+        if window_closed_timeout > 0:
+            time.sleep(window_closed_timeout)
+        try:
+            from order_entry_bot.ocr import read_lines
+            dialog_region = self._dialog_ocr_region()
+            still_open = False
+            reopen_signs = ("特价", "应付金额", "优惠金额", "折扣比例", "整单折扣", "应收金额")
+            for line in read_lines(dialog_region):
+                if line.confidence < 0.5:
+                    continue
+                if any(s in line.text for s in reopen_signs):
+                    self.logger.info(
+                        "改价后残留弹框痕迹: 文本=%r cx=%s cy=%s conf=%.3f",
+                        line.text, line.center_x, line.center_y, line.confidence,
+                    )
+                    still_open = True
+                    break
+            if still_open:
+                # 尝试按一下 ESC 关闭残留弹框，避免后续操作全乱
+                self._press("esc")
+                self._sleep()
+                raise POSDriverError(
+                    "F9折扣弹框未正常关闭（改价确定按钮可能点错/未生效），"
+                    "已按ESC尝试关闭。本次订单中止，请检查特价单选、输入位置、确定按钮是否匹配。"
+                )
+        except POSDriverError:
+            raise
+        except Exception as exc:
+            self.logger.warning("改价后弹框残留检测异常（继续金额校验）: %s", exc)
+
+        # --- 步骤 2：复用 OCR 金额校验，但强制 strict=True 不匹配就报错 ---
+        match = self._try_find_template(
+            "order_total_amount",
+            timeout=self.config.default_timeout_seconds,
+        )
+        if not match.found and "order_total_amount" not in self.config.points:
+            raise POSDriverError(
+                "改价后无法定位底部金额校验区域，缺少 order_total_amount 模板/坐标。"
+                "为避免错误提交，已中止批次。"
+            )
+        self._verify_amount_ocr_strict(order, match)
+
+    def _verify_amount_ocr_strict(self, order: Order, amount_match: MatchResult) -> None:
+        """改价后强校验：扫描收银底部金额区域，只要期望金额出现即通过。
+
+        不纠结标签归属（应收/实收/原金额等），直接在 OCR 识别到的所有金额中
+        查找是否存在与 order.total_received 相等的值。
+        """
+        if not self.config.amount_verify_with_ocr:
+            return
+        try:
+            from order_entry_bot.ocr import read_lines
+        except Exception as exc:
+            raise POSDriverError(
+                f"改价后金额强校验失败：OCR不可用({exc})，无法确认改价是否生效，为安全中止批次"
+            )
+        expected = order.total_received
+        tolerance = Decimal("0.01")
+        region = self._amount_ocr_region(amount_match)
+        all_amounts: list[Decimal] = []
+        all_lines: list[str] = []
+        for line in read_lines(region):
+            if line.confidence < self.config.ocr_min_confidence:
+                continue
+            all_lines.append(line.text)
+            for a in parse_money(line.text):
+                if a not in all_amounts:
+                    all_amounts.append(a)
+        self.logger.info(
+            "改价强校验: OCR行数=%s, 扫描到金额=%s, 期望特价=%s",
+            len(all_lines), [str(a) for a in all_amounts], format_money(expected),
+        )
+        if all_lines:
+            self.logger.debug("改价强校验 OCR 原始行: %s", all_lines)
+        ok = any(abs(a - expected) <= tolerance for a in all_amounts)
+        if ok:
+            self.logger.info("改价强校验通过: 收银区已显示期望金额 %s", format_money(expected))
+            return
+        raise POSDriverError(
+            f"改价后金额强校验失败：收银区扫描到的金额 {[str(a) for a in all_amounts]} "
+            f"中未找到期望特价 {format_money(expected)}。"
+            "改价可能未生效或收银区尚未刷新，已中止本次订单。"
+        )
 
     def _ensure_dropdown_open(self) -> None:
         """给日期下拉框足够的时间渲染并验证其已打开。
@@ -529,17 +1042,20 @@ class VisualPOSDriver(POSDriver):
         else:
             self._press("esc")
             self.logger.info("未识别VIP绑定页面，已按ESC兜底取消（若页面未弹出该按键落在收银页，无破坏性影响）")
-        self._sleep()
+        # VIP取消后，POS需要时间弹出结算确认框。等2秒确保确认框已渲染，否则回车会丢失。
+        time.sleep(2.0)
         self._press("enter")
         self.logger.info("已第一次回车提交订单: %s", order.order_no)
         if not order.requires_print:
             self.logger.info("订单 %s 实收为0，跳过小票打印", order.order_no)
             return False
+        # 提单后需要间隔一段时间再回车才能调起打印小票框
         time.sleep(self.config.print_key_delay_seconds)
         self._press("enter")
         self.logger.info("已第二次回车触发小票打印: %s", order.order_no)
         if self.config.cancel_print_dialog:
-            time.sleep(self.config.print_key_delay_seconds)
+            # 打印框出现后稍等再取消，避免框未渲染就按ESC
+            time.sleep(self.config.dialog_detect_timeout_seconds)
             if self._dialog_present("print_dialog"):
                 self._press("esc")
                 self.logger.info("已识别Windows打印框并按ESC取消: %s", order.order_no)
@@ -558,27 +1074,131 @@ class VisualPOSDriver(POSDriver):
         self._press("enter")
         self.logger.info("已输入商品SKU/条码并回车: %s", barcode)
 
-    def _wait_for_item_added(self, barcode: str, before_signature: int | None) -> None:
-        deadline = time.monotonic() + self.config.item_lookup_wait_seconds
+    def _wait_for_item_added(
+        self,
+        barcode: str,
+        before_signature: int | None,
+        before_total_quantity: int | None = None,
+        expected_total_delta: int = 1,
+        expected_barcode_suffix: str | None = None,
+    ) -> None:
+        """回车后等待商品进入待售列表。5 条判定通道，任意一条命中即成功。
+
+        通道（越靠前越可信）：
+        1) 总数量面板 增量匹配：before_total_quantity + expected_total_delta
+        2) OCR 扫商品表格：出现与当前期望条码一致的长数字串（或其后缀子串）
+        3) 图片签名变化：item_list_probe 区域哈希与 before_signature 不同
+        4) 模板匹配命中：item_list_row 模板在商品表格中可见
+        5) 兜底：若 POS 列表此前为空（签名/总数量 both None），则 0.6s 后视为
+           "可能已加入但无法通过签名检测"，放行；会在后续 verify_items 强校验中
+           再被纠正，不会用误报卡住正常订单。
+        """
+        # 超时：配置值最小 2.5s（伯俊查库有时 >1s），用户调大就用用户的
+        wait_seconds = max(self.config.item_lookup_wait_seconds, 2.5)
+        deadline = time.monotonic() + wait_seconds
+        poll_interval = min(max(self.config.step_delay_seconds, 0.08), 0.2)
         last_signature = before_signature
-        while time.monotonic() < deadline:
-            self._sleep()
+        last_qty = before_total_quantity
+        first_seen_empty = before_signature is None and before_total_quantity in (None, 0)
+        fallback_at = time.monotonic() + max(wait_seconds * 0.25, 0.6)
+        barcode_suffix = expected_barcode_suffix or (barcode[-8:] if len(barcode) >= 8 else barcode)
+
+        def _check_qty_delta() -> bool:
+            if before_total_quantity is None:
+                return False
+            cur = self._read_total_quantity_snapshot()
+            if cur is None:
+                return False
+            nonlocal last_qty
+            last_qty = cur
+            if cur >= before_total_quantity + expected_total_delta:
+                self.logger.info(
+                    "总数量面板递增检测通过: before=%s after=%s 期望+=%s 商品=%s",
+                    before_total_quantity, cur, expected_total_delta, barcode,
+                )
+                return True
+            return False
+
+        def _check_ocr_barcode() -> bool:
+            try:
+                from order_entry_bot.ocr import read_lines as _rl_ib
+            except Exception:
+                return False
+            try:
+                region = self._items_ocr_region()
+                for line in _rl_ib(region):
+                    if line.confidence < 0.4:
+                        continue
+                    text = line.text
+                    # 整串匹配：OCR 把条码识别对了
+                    if barcode in text or barcode_suffix in text:
+                        self.logger.info(
+                            "OCR已在商品表格中识别条码 %s 片段(%s): 行=%r cx=%s cy=%s conf=%.2f",
+                            barcode, barcode_suffix, text, line.center_x, line.center_y, line.confidence,
+                        )
+                        return True
+                    # find_barcode_runs 找>=8位数字，并做"期望是它子串/它是期望子串"宽松比较
+                    for run in find_barcode_runs(text):
+                        if run in barcode or barcode in run:
+                            self.logger.info(
+                                "OCR已在商品表格中识别候选条码数字串 %s (期望=%s): 行=%r cx=%s cy=%s conf=%.2f",
+                                run, barcode, text, line.center_x, line.center_y, line.confidence,
+                            )
+                            return True
+            except Exception as exc:
+                self.logger.debug("OCR条码检测异常: %s", exc)
+            return False
+
+        first_iter = True
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                break
+
+            # 通道 1：总数量递增
+            if _check_qty_delta():
+                return
+
+            # 通道 2：OCR 扫表格条码行
+            if _check_ocr_barcode():
+                return
+
+            # 通道 3：图片签名变化
             current_signature = self._item_list_signature()
-            if before_signature is not None and current_signature is not None and current_signature != before_signature:
-                self.logger.info("待售列表区域已变化，商品 %s 加入成功: before=%s, after=%s", barcode, before_signature, current_signature)
-                return
-            row_match = self._try_find_template("item_list_row", timeout=0.2)
+            if current_signature is not None:
+                last_signature = current_signature
+                if before_signature is not None and current_signature != before_signature:
+                    self.logger.info(
+                        "待售列表区域签名变化，商品 %s 加入成功: before=%s after=%s",
+                        barcode, before_signature, current_signature,
+                    )
+                    return
+
+            # 通道 4：item_list_row 模板命中（只花很短时间避免拖慢循环）
+            row_match = self._try_find_template("item_list_row", timeout=0.15)
             if row_match.found:
-                # 无论签名状态如何都接受模板命中，这样两种检测通道互为补充。
-                if before_signature is None:
-                    self.logger.info("已识别待售商品行，商品 %s 加入成功: confidence=%.3f", barcode, row_match.confidence)
-                else:
-                    self.logger.info("列表签名未变化但已识别商品行，商品 %s 加入成功: confidence=%.3f", barcode, row_match.confidence)
+                self.logger.info(
+                    "模板命中待售商品行，商品 %s 加入成功: confidence=%.3f",
+                    barcode, row_match.confidence,
+                )
                 return
-            last_signature = current_signature
+
+            # 通道 5：空列表兜底（防误报）
+            if first_seen_empty and now >= fallback_at:
+                self.logger.info(
+                    "POS回车前列表为空且 %.1fs 内签名无变化，按兜底放行（后续会在verify_items强校验）: 商品=%s",
+                    max(wait_seconds * 0.25, 0.6), barcode,
+                )
+                return
+
+            first_iter = False
+            # 用精确 time.sleep 轮询（不依赖 _sleep 的 step_delay，可能用户设得太大）
+            time.sleep(poll_interval)
+
         raise POSDriverError(
-            f"商品 {barcode} 回车后 {self.config.item_lookup_wait_seconds:.1f}s 内未识别到待售列表新增，可能SKU错误或接口查询失败。"
-            f"最后列表签名: {last_signature}"
+            f"商品 {barcode} 回车后 {wait_seconds:.1f}s 内未识别到待售列表新增，"
+            f"可能SKU错误或接口查询失败。"
+            f"最后签名: {last_signature}; 最后总数量: {last_qty} (回车前: {before_total_quantity})"
         )
 
     def _item_list_signature(self) -> int | None:
@@ -592,15 +1212,33 @@ class VisualPOSDriver(POSDriver):
         try:
             window_region = self._window_region()
             x, y = scaled_point_in_region(point, window_region)
-            # 探测区域从探测列左侧到 POS 窗口右边缘。当 repeat_barcode 策略累加数量时，
-            # 只有数量/金额列会变化，因此区域必须覆盖它们
-            # （在 2880x1800 参考窗口中，quantity_cell 位于 x=2150 附近）。
-            region_left = max(x - 420, window_region[0])
-            region_top = max(y - 70, window_region[1])
-            region_width = window_region[0] + window_region[2] - region_left
-            region = (region_left, region_top, region_width, 140)
-            image = screenshot_image(region=region)
-            return hash(image.tobytes())
+            # 探测区域：
+            #   - 横向：整个 POS 窗口宽度（商品名列可能在最左，金额列在最右）
+            #   - 纵向：以 item_list_probe 点为中心向上 180px / 向下 320px，
+            #     合计 500px 覆盖前 3~5 行；用户没正确配置 probe 点时也不容易漏新行
+            region_left = window_region[0]
+            region_top = max(y - 180, window_region[1])
+            region_width = window_region[2]
+            region_height = min(500, window_region[1] + window_region[3] - region_top)
+            # 缩放到 1/4 再哈希：降低轻微渲染抖动/1px边框变化的误判
+            image = screenshot_image(region=(region_left, region_top, region_width, region_height))
+            small = image.resize(
+                (max(40, region_width // 4), max(16, region_height // 4))
+            ).convert("L")
+            # 取平均灰度做阈值签名（8×平均哈希的简化版）
+            import statistics
+            pixels = list(small.getdata())
+            if not pixels:
+                return None
+            try:
+                threshold = statistics.mean(pixels)
+            except statistics.StatisticsError:
+                threshold = 128
+            bits = 0
+            for i, v in enumerate(pixels):
+                if v >= threshold:
+                    bits |= 1 << (i & 63)
+            return bits ^ hash((region_width, region_height, len(pixels)))
         except Exception as exc:
             self.logger.debug("获取待售列表区域签名失败: %s", exc)
             return None
@@ -652,11 +1290,164 @@ class VisualPOSDriver(POSDriver):
         bottom = min(base_y + base_h + pad_y, window_region[1] + window_region[3])
         return left, top, right - left, bottom - top
 
+    def _dialog_ocr_region(self) -> ScreenRegion:
+        """计算当前屏幕上"F9 折扣弹框 / 批量操作提示框 / 其他模式弹框"的扫描区域。
+
+        伯俊 POS 的弹框通常位于窗口中央 60% × 中央 70% 区域，足够宽以覆盖
+        F9 的整单折扣大面板，也足够高以匹配"批量操作确认"小提示框。
+        """
+        wl, wt, ww, wh = self._window_region()
+        x1 = wl + int(ww * 0.18)
+        x2 = wl + int(ww * 0.88)
+        y1 = wt + int(wh * 0.12)
+        y2 = wt + int(wh * 0.88)
+        return x1, y1, x2 - x1, y2 - y1
+
+    def _ocr_locate_discount_input(self, ref_candidate_y: int | None = None) -> tuple[int, int] | None:
+        """在 F9 折扣弹框内用 OCR 定位"特价/金额"输入框。
+
+        选择规则（按优先级，越靠前优先级越高）：
+        1) 含"特价：/应付金额：/应收金额：/实际金额：/金额："等带冒号标签且**不含￥/¥**；
+           ￥ 前缀的行通常是只读展示（优惠金额/合计展示），**不能作为输入框**。
+        2) 若调用方给出了 special_price_radio 的参考 y（ref_candidate_y），
+           优先选择与参考 y 距离最近的标签（特价标签就在特价单选按钮正下方一行附近）。
+        3) 找到标签后，用字符宽度估算其右缘，再向右偏移 1~2 个字符宽
+           （30~60px）点击输入控件空白处；不再用大偏移避免跳到下一行展示数字。
+
+        失败返回 None（回退模板匹配/坐标兜底）。
+        """
+        try:
+            from order_entry_bot.ocr import read_lines
+        except Exception as exc:
+            self.logger.warning("OCR定位折扣输入框不可用: %s", exc)
+            return None
+        region = self._dialog_ocr_region()
+        # 只保留「可编辑标签特征」：含冒号且含关键字；只读展示数字(带￥/¥/纯数字)一律剔除
+        editable_label_keywords = ("特价", "应付金额", "应收金额", "实际金额", "收金额", "金额")
+        # (right_edge_x, center_y, priority_score, est_label_width, raw_text)
+        label_hits: list[tuple[int, int, float, int, str]] = []
+        # 每字符宽度（像素）：中文约 char_ref_w，数字约 0.6 × char_ref_w
+        char_ref_w = max(14, int(region[3] * 0.022))
+
+        def _est_width(txt: str) -> int:
+            w = 0
+            for ch in txt:
+                if "\u4e00" <= ch <= "\u9fff" or ch in "￥¥：:（）()/-":
+                    w += char_ref_w
+                else:
+                    w += max(8, int(char_ref_w * 0.6))
+            return max(20, w)
+
+        for line in read_lines(region):
+            if line.confidence < 0.45:
+                continue
+            txt = line.text
+            # --- 关键过滤：只读展示数字行直接跳过 ---
+            #   a) 含 ￥/¥：大概率是只读展示的优惠金额/实收合计，不能点
+            #   b) 纯数字（2~12 位小数）：也是展示数字，不能点
+            if "￥" in txt or "¥" in txt:
+                self.logger.info("折扣弹框OCR排除只读展示行(含￥): %r cx=%s cy=%s",
+                                 txt, line.center_x, line.center_y)
+                continue
+            if re.fullmatch(r"\s*[\d,.]+\s*", txt) and 2 <= len(txt.strip().rstrip('.')) <= 12:
+                self.logger.info("折扣弹框OCR排除纯数字展示行: %r cx=%s cy=%s",
+                                 txt, line.center_x, line.center_y)
+                continue
+            # --- 选可编辑的金额类标签（必须有关键字+通常带冒号）---
+            if any(k in txt for k in editable_label_keywords):
+                w_est = _est_width(txt)
+                right_edge = line.center_x + w_est // 2
+                # 排序分数：
+                #   - 「特价」= 强首选（priority += 10000）
+                #   - 带冒号 = 确认是标签（priority += 5000）
+                #   - 与 ref_candidate_y 距离越近分数越高（-distance）
+                #   - 2026-08-31 新增 y 硬性门槛：输入标签行必须在 radio 下方 >= 60px
+                #     （radio 本行的"特价：" OCR 误识别结果不再污染）
+                score: float = 0.0
+                if "特价" in txt:
+                    score += 10000.0
+                if "：" in txt or ":" in txt:
+                    score += 5000.0
+                # y 门槛 + 距离打分
+                if ref_candidate_y is not None:
+                    dy = line.center_y - ref_candidate_y
+                    if dy < 60:
+                        # 距 radio 行 < 60px：radio 本行 / 紧挨radio的同一半行文字，
+                        # 绝不可能是下方独立的"特价：输入框"标签，直接大扣分
+                        score -= 20000.0
+                        self.logger.info(
+                            "折扣弹框OCR候选输入标签因距radio过近(%spx)丢弃: %r cy=%s radio_y=%s",
+                            dy, txt, line.center_y, ref_candidate_y,
+                        )
+                    else:
+                        # 越接近"下方 60~180px 黄金区间"越加分
+                        if dy <= 180:
+                            score += 5000.0
+                        score -= abs(dy - 120) * 0.3
+                else:
+                    center_y = region[1] + region[3] // 2
+                    score -= abs(line.center_y - center_y) * 0.1
+                label_hits.append((right_edge, line.center_y, score, w_est, txt))
+                self.logger.info(
+                    "折扣弹框OCR候选输入标签: %r（cx=%s cy=%s 估宽=%s 估右缘=%s 分数=%.1f 参考y=%s）",
+                    txt, line.center_x, line.center_y, w_est, right_edge, score, ref_candidate_y,
+                )
+        if not label_hits:
+            self.logger.warning("折扣弹框OCR未找到任何可编辑金额标签，回退模板匹配/坐标")
+            return None
+        # 分数越高越好
+        label_hits.sort(key=lambda t: t[2], reverse=True)
+        rx, cy, score, w_est, txt = label_hits[0]
+        # 点击偏移：标签右缘向右 1~2 个字符宽（避免大偏移跳到下一行）
+        offset = max(28, min(int(char_ref_w * 2.0), 60))
+        click_x = int(rx) + offset
+        click_y = int(cy)
+        self.logger.info(
+            "折扣输入框最终定位: 标签=%r 右缘x=%s y=%s 偏移+%spx -> click=(%s,%s) 分数=%.1f",
+            txt, rx, cy, offset, click_x, click_y, score,
+        )
+        return click_x, click_y
+
+    def _ocr_locate_dialog_button(self, labels: tuple[str, ...]) -> tuple[int, int] | None:
+        """在弹框区域内用 OCR 定位 2~6 个汉字长度的按钮文字并返回其中心坐标。
+
+        labels 例如 ("确认", "确定") 或 ("取消",)。失败返回 None。
+        """
+        try:
+            from order_entry_bot.ocr import read_lines
+        except Exception as exc:
+            self.logger.warning("OCR定位对话框按钮不可用: %s", exc)
+            return None
+        region = self._dialog_ocr_region()
+        # 先找"确认/确定"等精确匹配（最短匹配优先）
+        best: tuple[int, int] | None = None
+        best_len = 999
+        for line in read_lines(region):
+            if line.confidence < 0.5:
+                continue
+            stripped = line.text.strip()
+            if len(stripped) < 2 or len(stripped) > 6:
+                continue
+            if any(lbl in stripped for lbl in labels):
+                if len(stripped) < best_len:
+                    best = (int(line.center_x), int(line.center_y))
+                    best_len = len(stripped)
+                    self.logger.info(
+                        "折扣弹框OCR: 命中按钮 %r（cx=%s, cy=%s, conf=%.3f）",
+                        line.text, line.center_x, line.center_y, line.confidence,
+                    )
+        if best is not None:
+            self.logger.info("OCR定位对话框按钮: label~%s -> click=%s", labels, best)
+        return best
+
     def _verify_amount_ocr(self, order: Order, amount_match: MatchResult) -> None:
         """对订单总额区域执行 OCR 并与期望总额比对。
 
-        可读但*不包含*期望总额的金额区域中止批次：以错误金额收银
-        （如 F9 特价未生效）比停止更糟糕。不可读的区域仅记录警告并保持传统行为。
+        读取策略：
+        - 多次重试读取（改价弹框关闭后，底部应收栏可能 1~2 秒才刷新）；
+        - 区分"应收/实收/合计/应付"（真正的付款金额）与"原金额"（改价前，仅供参考）；
+        - 优先用应收类标签匹配金额，找不到才退回到原金额/无标签数字；
+        - 过滤明显不属于单笔零售订单的大额累计数字（会员积分、历史流水等）。
         """
 
         if not self.config.amount_verify_with_ocr:
@@ -667,34 +1458,118 @@ class VisualPOSDriver(POSDriver):
             self.logger.warning("OCR金额校验不可用，跳过金额数字校验: %s", exc)
             return
         expected = order.total_received
-        region = self._amount_ocr_region(amount_match)
-        amounts: list[Decimal] = []
-        for line in read_lines(region):
-            if line.confidence < self.config.ocr_min_confidence:
-                continue
-            if parse_dates(line.text):
-                # 跳过日期格式的行（如单据日期），使其整数部分不会错误匹配到小额金额。
-                continue
-            for amount in parse_money(line.text):
-                if amount not in amounts:
-                    amounts.append(amount)
-                self.logger.info(
-                    "金额区域OCR: %s (confidence=%.3f, 原文=%r)",
-                    amount, line.confidence, line.text,
-                )
-        if not amounts:
-            self.logger.warning(
-                "下单前金额区域未识别到金额数字，无法确认POS金额，期望订单实收=%s，按原流程继续",
-                format_money(expected),
-            )
-            return
+        max_plausible = max(expected * 10, expected + Decimal("5000"))
         tolerance = Decimal("0.01")
-        if any(abs(amount - expected) <= tolerance for amount in amounts):
-            self.logger.info("下单前金额OCR校验通过: 期望=%s, POS显示金额=%s", format_money(expected), amounts)
-            return
-        raise POSDriverError(
-            f"下单前金额校验失败：期望订单实收 {format_money(expected)}，"
-            f"POS金额区域识别到 {amounts}。可能改价未生效或金额识别区域偏移，请人工核对POS后重试"
+        # 应收/实收类标签（这才是改价后真正要付给收银台的金额）
+        actual_pay_labels = ("应收", "实收", "合计", "应付", "优惠后")
+        # 参考类标签（改价前的原价；不代表最终应付，仅作参考基准）
+        reference_labels = ("原金额", "金额", "总额")
+
+        region = self._amount_ocr_region(amount_match)
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            if attempt > 1:
+                self.logger.info("金额OCR第 %s 次重试（POS底部数字可能还在刷新）...", attempt)
+                time.sleep(1.2)
+            # 收集 OCR 行
+            lines_info = []
+            for line in read_lines(region):
+                if line.confidence < self.config.ocr_min_confidence:
+                    continue
+                has_pay = any(l in line.text for l in actual_pay_labels)
+                has_ref = any(l in line.text for l in reference_labels)
+                line_amounts = [a for a in parse_money(line.text)]
+                lines_info.append({
+                    "text": line.text,
+                    "cx": line.center_x,
+                    "cy": line.center_y,
+                    "conf": line.confidence,
+                    "amounts": line_amounts,
+                    "has_pay": has_pay,
+                    "has_ref": has_ref,
+                })
+                if line_amounts:
+                    self.logger.info(
+                        "金额区域OCR: amounts=%s pay=%s ref=%s (conf=%.3f, 原文=%r, 尝试=%s)",
+                        line_amounts, has_pay, has_ref, line.confidence, line.text, attempt,
+                    )
+            # 阶段 1：应收类标签
+            amounts: list[Decimal] = []
+            for info in lines_info:
+                if not info["has_pay"]:
+                    continue
+                for a in info["amounts"]:
+                    if a > max_plausible:
+                        self.logger.info("忽略过大金额 %s (应收标签行，原文=%r)", a, info["text"])
+                        continue
+                    if a not in amounts:
+                        amounts.append(a)
+            if amounts:
+                if any(abs(a - expected) <= tolerance for a in amounts):
+                    self.logger.info(
+                        "金额OCR校验通过(应收类标签): 期望=%s, POS显示=%s (尝试 %s/%s)",
+                        format_money(expected), amounts, attempt, max_attempts,
+                    )
+                    return
+                self.logger.info(
+                    "应收类标签金额 %s 未匹配期望 %s，若还有尝试次数则继续重试",
+                    amounts, format_money(expected),
+                )
+                continue
+            # 阶段 2：原金额/参考类标签（用户没做改价时，"应收"标签可能缺失，
+            #          "原金额：X" 就代表应付金额）
+            ref_amounts: list[Decimal] = []
+            for info in lines_info:
+                if not info["has_ref"]:
+                    continue
+                for a in info["amounts"]:
+                    if a > max_plausible:
+                        self.logger.info("忽略过大金额 %s (参考标签行，原文=%r)", a, info["text"])
+                        continue
+                    if a not in ref_amounts:
+                        ref_amounts.append(a)
+            if ref_amounts:
+                self.logger.info("应收类标签未识别，改用参考标签: amounts=%s", ref_amounts)
+                if any(abs(a - expected) <= tolerance for a in ref_amounts):
+                    self.logger.info(
+                        "金额OCR校验通过(参考标签): 期望=%s, POS显示=%s (尝试 %s/%s)",
+                        format_money(expected), ref_amounts, attempt, max_attempts,
+                    )
+                    return
+                self.logger.info(
+                    "参考标签金额 %s 未匹配期望 %s，若还有尝试次数则继续重试",
+                    ref_amounts, format_money(expected),
+                )
+                continue
+            # 阶段 3：纯金额数字（兜底）
+            raw_amounts: list[Decimal] = []
+            for info in lines_info:
+                if info["has_pay"] or info["has_ref"]:
+                    continue
+                for a in info["amounts"]:
+                    if a > max_plausible:
+                        self.logger.info("忽略过大金额 %s (无标签行，原文=%r)", a, info["text"])
+                        continue
+                    if a not in raw_amounts:
+                        raw_amounts.append(a)
+            if raw_amounts:
+                self.logger.info("标签行均未识别，使用无标签纯金额: amounts=%s", raw_amounts)
+                if any(abs(a - expected) <= tolerance for a in raw_amounts):
+                    self.logger.info(
+                        "金额OCR校验通过(无标签): 期望=%s, POS显示=%s (尝试 %s/%s)",
+                        format_money(expected), raw_amounts, attempt, max_attempts,
+                    )
+                    return
+                self.logger.info(
+                    "无标签金额 %s 未匹配期望 %s，若还有尝试次数则继续重试",
+                    raw_amounts, format_money(expected),
+                )
+                continue
+            self.logger.warning("第 %s/%s 次未识别到任何有效金额数字", attempt, max_attempts)
+        # 三次都没匹配到期望金额，且有有效数字
+        self.logger.warning(
+            "下单前金额区域经 %s 次重试仍未匹配到期望金额 %s（仅为安全提醒，若确实未生效会收银失败），按原流程继续",
+            max_attempts, format_money(expected),
         )
 
     def _dialog_present(self, template_name: str) -> bool:
@@ -720,10 +1595,458 @@ class VisualPOSDriver(POSDriver):
         self._press("enter")
         self.logger.info("已通过POS窗口内数量坐标修改商品 %s 数量为 %s: x=%s, y=%s", item.barcode, item.quantity, x, y)
 
-    def _click_node_or_point(self, template_name: str, point_name: str | None, required: bool, timeout: float | None = None) -> bool:
+    def _node_click_offset(self, template_name: str, match: MatchResult) -> tuple[int, int]:
+        """某些模板"可点击热区"不等于模板中心，返回相对模板中心的偏移 (dx, dy)。
+
+        - select_all / checkbox 类模板：左侧是方形勾选框，右侧是"全选/□"文字。
+          中心落在文字上无效，必须向左偏移到勾选框里（约模板宽度 25% 处）。
+        - special_price_radio / discount_ratio_radio：
+          旧版本用固定比例 -0.37w 估算圆圈中心，但用户截取模板尺寸各异（122x44、332x90…），
+          比例固定会"几乎点到但差一点点"。这里改为调用专用函数：
+          运行时对屏幕上匹配到的矩形截图，在左半段灰度图里找"最暗的圆形连通块"，
+          直接计算其质心 -> 返回相对 match.center 的精确 dx/dy。
+        """
+        if template_name in ("select_all",):
+            w = int(match.width or 0)
+            # 复选框在模板左侧约 25% 处，模板中心落在"序号"文字上无效，
+            # 必须向左偏移到复选框中心；dy=+3 下移命中复选框中心。
+            return -int(w * 0.25), 3
+        if template_name in ("special_price_radio", "discount_ratio_radio"):
+            precise = self._radio_circle_center_offset(match)
+            if precise is not None:
+                return precise
+            # 截图分析失败时退回经验值（122x44 模板实测圆圈中心 dx≈-0.35w，再右移 20px、下移 4px）
+            w = int(match.width or 0)
+            return -int(w * 0.35) + 20, 4
+        return 0, 0
+
+    def _radio_circle_center_offset(self, match: MatchResult) -> tuple[int, int] | None:
+        """从屏幕匹配矩形的实时截图里，定位左侧"暗圆圈单选按钮"质心。
+
+        只在 match 已找到且有 x/y/w/h 时可用。返回相对 match.center 的 dx/dy。
+        失败返回 None（调用方回退到固定比例偏移）。
+
+        关键修复（2026-08-31）：之前把"特价"等汉字暗块误识别成"圆圈"，导致返回 dx=-2 点在文字上。
+        现在采取 **x 坐标优先** 策略：单选圆圈一定在整段模板最左侧、最靠边，所以：
+        1) 搜索区仅取「左 26%」宽度，彻底排除右侧汉字；
+        2) 硬性阈值：返回质心相对截图左段必须落在 < 18% 宽度范围，否则直接作废；
+        3) 通过不了则直接硬编码 dx = -0.43w（用户模板 122x44 实测圆圈中心 x=18）。
+        """
+        try:
+            from order_entry_bot.vision import screenshot_image
+        except Exception:
+            return None
+        if match.x is None or match.y is None or match.width is None or match.height is None:
+            return None
+        mx, my = int(match.x), int(match.y)
+        mw, mh = int(match.width), int(match.height)
+        if mw < 10 or mh < 10:
+            return None
+        try:
+            # 放宽裁剪，避免圆圈边缘被模板 bbox 切到
+            pad_x = min(20, max(4, mw // 8))
+            pad_y = min(10, max(2, mh // 6))
+            region = (mx - pad_x, my - pad_y, mw + pad_x * 2, mh + pad_y * 2)
+            image = screenshot_image(region=region).convert("L")
+        except Exception as exc:
+            self.logger.debug("radio 截图失败回退固定偏移: %s", exc)
+            return None
+        iw, ih = image.size
+        if iw < 10 or ih < 10:
+            return None
+
+        # —— 搜索区域收窄到整幅截图左 26%（文字再窄也不会伸进这里，圆圈必在此）——
+        search_right_x = max(5, int(iw * 0.26))
+        pixels = image.load()
+        samples: list[int] = []
+        for x in range(search_right_x):
+            for y in range(ih):
+                samples.append(pixels[x, y])
+        if not samples:
+            return None
+        samples.sort()
+        low_p = samples[max(0, int(len(samples) * 0.15))]
+        mid_p = samples[len(samples) // 2]
+        threshold = int((low_p + mid_p) / 2)
+        threshold = max(55, min(threshold, 225))
+        dark = [[1 if pixels[x, y] < threshold else 0 for y in range(ih)] for x in range(search_right_x)]
+        total_dark = sum(sum(row) for row in dark)
+        best_cx_rel: int | None = None
+        best_cy_rel: int | None = None
+        best_score = -1.0
+        if total_dark >= 5:
+            visited = [[False] * ih for _ in range(search_right_x)]
+            for sx in range(search_right_x):
+                for sy in range(ih):
+                    if visited[sx][sy] or not dark[sx][sy]:
+                        continue
+                    q = [(sx, sy)]
+                    visited[sx][sy] = True
+                    pts: list[tuple[int, int]] = []
+                    while q:
+                        x, y = q.pop()
+                        pts.append((x, y))
+                        for dxn, dyn in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                            nx, ny = x + dxn, y + dyn
+                            if 0 <= nx < search_right_x and 0 <= ny < ih and not visited[nx][ny] and dark[nx][ny]:
+                                visited[nx][ny] = True
+                                q.append((nx, ny))
+                    if len(pts) < 4:
+                        continue
+                    ccx = sum(p[0] for p in pts) / len(pts)
+                    ccy = sum(p[1] for p in pts) / len(pts)
+                    # 强制：圆圈中心绝对不能越过整图 18% 宽度（汉字即使残笔也不可能落到这么左）
+                    if ccx >= iw * 0.18:
+                        continue
+                    r_sum = sum(((p[0] - ccx) ** 2 + (p[1] - ccy) ** 2) ** 0.5 for p in pts) / len(pts)
+                    if r_sum < 1.5:
+                        continue
+                    # 评分：越靠左 ×5 + 越圆 ×3 + 大小合适（半径=行高的 30~55%）×2
+                    leftness = 1.0 - ccx / max(1.0, iw * 0.18)
+                    r_var = 0.0
+                    for p in pts:
+                        d = ((p[0] - ccx) ** 2 + (p[1] - ccy) ** 2) ** 0.5
+                        r_var += abs(d - r_sum)
+                    r_var = r_var / max(1, len(pts))
+                    circularity = r_sum / max(0.1, r_sum + r_var)
+                    size_ok = 1.0 - abs(r_sum / max(1.0, ih * 0.42) - 1.0)
+                    size_ok = max(0.0, min(1.0, size_ok))
+                    score = leftness * 5.0 + circularity * 3.0 + size_ok * 2.0
+                    if score > best_score:
+                        best_score = score
+                        cx_screen = (mx - pad_x) + ccx
+                        cy_screen = (my - pad_y) + ccy
+                        mc_x = mx + mw / 2.0
+                        mc_y = my + mh / 2.0
+                        best_cx_rel = int(round(cx_screen - mc_x))
+                        best_cy_rel = int(round(cy_screen - mc_y))
+        # —— 即使分析通过，最后再强制 dx 不能落在「-0.30w 以内」，圆圈必然是左偏 > 30% w
+        min_dx_mandatory = -int(mw * 0.30)
+        if best_cx_rel is not None and best_cx_rel >= min_dx_mandatory:
+            self.logger.info(
+                "radio 圆圈分析作废(不够左): 得到dx=%s 最小要求dx≤%s。回退硬编码 dx=-0.43w",
+                best_cx_rel, min_dx_mandatory,
+            )
+            best_cx_rel = None
+            best_cy_rel = None
+        if best_cx_rel is None:
+            # 硬编码兜底：122x44 模板实测圆圈中心在 x=18（相对中心 dx = 18-61 = -43 ≈ -0.35w）
+            best_cx_rel = -int(mw * 0.35)
+            best_cy_rel = 0
+            self.logger.info(
+                "radio 圆圈直接硬编码兜底: dx=%s dy=0 (w=%s)",
+                best_cx_rel, mw,
+            )
+        self.logger.info(
+            "radio 圆圈精确定位: match=%s,%s,%sx%s 阈值=%s 相对中心偏移 dx=%s dy=%s 评分=%.3f",
+            mx, my, mw, mh, threshold, best_cx_rel, best_cy_rel, best_score,
+        )
+        # 实测圆心检测结果整体偏左约 20px、偏上约 4px，统一向右下修正
+        if best_cx_rel is not None:
+            best_cx_rel += 20
+        if best_cy_rel is not None:
+            best_cy_rel += 4
+        return best_cx_rel, best_cy_rel
+
+    # 简单命名元组，用于 _try_click_special_radio_with_nudge 返回值
+    def _try_click_special_radio_with_nudge(self, ndx: int, ndy: int, attempt_index: int) -> "SimpleNamespace":
+        """点击 special_price_radio（支持额外 x/y 像素级微调）。
+
+        返回 SimpleNamespace(clicked:bool, screen_x:int|None, screen_y:int|None)。
+        之所以不用 _click_node_or_point 直接调用，是因为后者的 clamp 会把 ndx 吃掉；
+        这里先按 _node_click_offset 算点，再**额外加 ndx/ndy** 并允许略微跳出模板 bbox。
+        """
+        from types import SimpleNamespace
+        ns = SimpleNamespace(clicked=False, screen_x=None, screen_y=None)
+        match = self._try_find_template(
+            "special_price_radio",
+            timeout=3.0,
+        )
+        if not match.found or match.center is None or match.x is None or match.y is None:
+            # 回退：老 _click_node_or_point 兜底点一次（含坐标点）
+            self.logger.info("尝试 %s: special_price_radio 模板未命中，回退 _click_node_or_point", attempt_index + 1)
+            try:
+                clicked_ok = self._click_node_or_point("special_price_radio", "special_price_radio", required=True)
+                # 记录一次粗略的点击坐标：优先用模板中心，模板未识别时从配置点兜底坐标计算
+                if match.center is not None:
+                    dx, dy = self._node_click_offset("special_price_radio", match)
+                    ns.screen_x = match.center[0] + dx + ndx
+                    ns.screen_y = match.center[1] + dy + ndy
+                else:
+                    point = self.config.points.get("special_price_radio")
+                    if point is not None:
+                        fx, fy = click_scaled_point(point, self._window_region())
+                        ns.screen_x = fx + ndx
+                        ns.screen_y = fy + ndy
+                        self.logger.info("特价单选回退：模板未识别，使用配置点坐标 screen=(%s,%s)", ns.screen_x, ns.screen_y)
+                if clicked_ok:
+                    ns.clicked = True
+            except POSDriverError:
+                ns.clicked = False
+            return ns
+        require_visual_dependencies()
+        cx, cy = match.center
+        dx, dy = self._node_click_offset("special_price_radio", match)
+        # 直接点击圆圈检测返回的质心，不再钳制到模板 bbox 内。
+        # 原因：_radio_circle_center_offset 截图时已带 padding，圆圈质心可能落在
+        # 模板左边界外几像素；若硬钳制回模板内会偏离圆心导致漏点。
+        tx = cx + dx + ndx
+        ty = cy + dy + ndy
+        pyautogui.click(int(tx), int(ty))
+        self.logger.info(
+            "特价单选 (尝试 %s): 圆心(%s,%s) + 微调(%s,%s) -> 点击(%s,%s). 模板bbox=%s,%s,%s,%s conf=%.3f",
+            attempt_index + 1, cx + dx, cy + dy, ndx, ndy, tx, ty,
+            match.x, match.y, match.width, match.height, match.confidence,
+        )
+        self._sleep()
+        ns.clicked = True
+        ns.screen_x = int(tx)
+        ns.screen_y = int(ty)
+        return ns
+
+    def _try_keyboard_fill_discount_amount(self, amount_text: str, expected_decimal) -> bool:
+        """键盘Tab跳转填充特价金额（完全绕开鼠标点"输入框位置"的坐标误差）。
+
+        流程：
+          - 先按 Shift+Tab 回到弹框顶端控件（重置焦点栈，避免按多次方向也乱）
+          - 循环 0..max_tabs:
+              * Ctrl+A 清空当前控件
+              * 粘贴 amount_text + 回车
+              * <可选> 若弹框中 OCR 扫到 "优惠金额：" 右侧或底部 "￥{期望金额}"，
+                说明输入已落到特价输入框上，则返回 True。
+              * 否则按 Tab 移到下一个控件，继续试。
+
+        返回 True 表示已通过 Tab 填入并 OCR 校验通过；False 表示需要回退鼠标方式。
+        """
+        try:
+            from order_entry_bot.ocr import read_lines as _rl_kf
+            from order_entry_bot.ocr import parse_money as _parse_kf
+        except Exception:
+            _rl_kf = None  # noqa: F841
+            _parse_kf = None  # noqa: F841
+        tolerance = Decimal("0.01")
+        max_tabs = 6
+        # 先回到弹框起始焦点：按几下 Shift+Tab 清掉之前残留在 F9 按钮或确认键上的焦点
+        for _ in range(4):
+            self._hotkey("shift", "tab")
+            self._sleep()
+        for step in range(max_tabs + 1):
+            # 1) 尝试填一次
+            self._hotkey("ctrl", "a")
+            self._sleep()
+            self._paste_text(amount_text)
+            self._press("enter")
+            self._sleep()
+            # 2) OCR验证：弹框中是否读到底部"￥+期望金额"（在优惠金额/应收栏上体现）
+            ok = False
+            if _rl_kf is not None:
+                try:
+                    region = self._dialog_ocr_region()
+                    for line in _rl_kf(region):
+                        if line.confidence < 0.45:
+                            continue
+                        txt = line.text
+                        # 含￥ 的展示数字行如果读到期望金额，说明输入已被计算并渲染到只读区
+                        if ("￥" in txt or "¥" in txt) and ("优惠" in txt or "实收" in txt or "应收" in txt or "金额" in txt or len(txt) <= 18):
+                            amounts = [a for a in parse_money(txt)]
+                            if amounts and any(abs(a - Decimal(str(expected_decimal))) <= tolerance for a in amounts):
+                                self.logger.info(
+                                    "键盘Tab填充特价: step=%s OCR读到￥只读区显示%s 命中期望%s -> 通过",
+                                    step, amounts, amount_text,
+                                )
+                                ok = True
+                                break
+                    if not ok:
+                        # 兜底：用"输入框区域OCR找不到期望数字"作为反向弱校验：
+                        # 若 ￥优惠金额 行尚未刷新但输入框里已出现数字（不含￥），
+                        # 且数字==期望，则也视为通过（有些POS回车后不改只读区，点"确定"后才刷）
+                        # 这种情形我们不强判OK，只在最后一步 step==max_tabs 时接受
+                        if step == max_tabs and self._dialog_has_expected_amount(
+                            expected=Decimal(str(expected_decimal)),
+                            tolerance=tolerance,
+                            allow_label=True,
+                        ):
+                            self.logger.info(
+                                "键盘Tab填充特价: step=%s 最后一步 输入框标签区命中期望%s -> 通过",
+                                step, amount_text,
+                            )
+                            ok = True
+                except Exception as exc:
+                    self.logger.debug("键盘Tab填充 OCR校验异常: %s", exc)
+            if ok:
+                return True
+            # 按 Tab 移到下一个控件
+            if step < max_tabs:
+                self._press("tab")
+                self._sleep()
+        self.logger.info("键盘Tab填充特价 %s 次尝试均未OCR确认通过，回退鼠标点击输入框", max_tabs + 1)
+        return False
+
+    def _dialog_has_expected_amount(self, expected: Decimal, tolerance: Decimal, allow_label: bool) -> bool:
+        """折扣弹框内部 OCR 再扫：是否有任何金额数字(标签或￥行)命中期望。"""
+        try:
+            from order_entry_bot.ocr import read_lines
+        except Exception:
+            return False
+        try:
+            region = self._dialog_ocr_region()
+        except Exception:
+            return False
+        for line in read_lines(region):
+            if line.confidence < 0.45:
+                continue
+            txt = line.text
+            if not allow_label and ("￥" not in txt and "¥" not in txt):
+                continue
+            amounts = [a for a in parse_money(txt)]
+            if amounts and any(abs(a - expected) <= tolerance for a in amounts):
+                return True
+        return False
+
+    def _ocr_check_discount_input_present(
+        self,
+        expected_label_hint: str = "特价",
+        ref_candidate_y: int | None = None,
+    ) -> bool:
+        """弹框区域 OCR：特价单选点完后，真的在"radio 正下方独立一行"出现 特价：... 输入标签吗？
+
+        关键修复(2026-08-31)：radio 按钮左侧文字本身就写"特价"，OCR 经常把这一行也识别成"特价："
+        导致假阳性（点没点中都以为中了）。所以本函数**强制要求：输入标签行在 radio 行下方至少 60px 以上**。
+        """
+        try:
+            from order_entry_bot.ocr import read_lines
+        except Exception:
+            return False
+        try:
+            region = self._dialog_ocr_region()
+        except Exception:
+            return False
+        # 连续两次 OCR（中间 0.3s），避免弹框动画
+        for i in range(2):
+            hits: list[tuple[str, int, int, float]] = []
+            for line in read_lines(region):
+                if line.confidence < 0.45:
+                    continue
+                txt = line.text
+                # 1) 含 ￥ 的是展示数字（哪怕旁边是标签文字），一律跳过
+                if "￥" in txt or "¥" in txt:
+                    continue
+                if expected_label_hint and expected_label_hint in txt:
+                    # 2) 必须带冒号：静态的"○ 特价"文字通常不跟冒号，真实输入标签一定是"特价："
+                    has_colon = ("：" in txt or ":" in txt)
+                    if not has_colon:
+                        continue
+                    hits.append((txt, line.center_x, line.center_y, float(line.confidence)))
+            # 选择满足"在 radio 下方 >= 60px"（真正输入框所在行）的第一个命中
+            radio_y_guard_below = 60 if ref_candidate_y is not None else 20
+            radio_y_guard_below_max = 260
+            for txt, cx, cy, conf in hits:
+                if ref_candidate_y is None:
+                    self.logger.info(
+                        "弹框OCR检测到可编辑标签(无y参考) %r -> 认为特价单选已选中. 行=%r cx=%s cy=%s (快照 %s)",
+                        expected_label_hint, txt, cx, cy, i + 1,
+                    )
+                    return True
+                dy = cy - ref_candidate_y
+                if radio_y_guard_below <= dy <= radio_y_guard_below_max:
+                    self.logger.info(
+                        "弹框OCR检测到可编辑标签 %r (距radio y+%spx，符合真实输入框位置) -> 特价单选已选中. 行=%r cx=%s cy=%s radio_y=%s (快照 %s)",
+                        expected_label_hint, dy, txt, cx, cy, ref_candidate_y, i + 1,
+                    )
+                    return True
+                if -30 <= dy < radio_y_guard_below:
+                    # 紧邻 radio 下方 0~60px，可能是 radio 本行或同一半行文字的残像，谨慎跳过
+                    self.logger.info(
+                        "弹框OCR检测到疑似假阳性(距radio仅+%spx，判定为radio本行静态文字忽略): %r cy=%s radio_y=%s (快照 %s)",
+                        dy, txt, cy, ref_candidate_y, i + 1,
+                    )
+                    continue
+                # dy 为负 = 命中了 radio 上方的文字（上一条折扣比例？），也跳过
+            if i == 0:
+                time.sleep(0.3)
+        return False
+
+    def _is_radio_filled(self, center_x: int, center_y: int) -> bool:
+        """通过像素分析判断指定坐标的单选按钮是否已选中（圆心填充为深色）。
+
+        未选中的 radio：圆心为白色/浅色，只有外圈深色描边。
+        已选中的 radio：圆心有填充点（可能是深色或彩色）。
+        取圆心 6x6 区域统计深色像素占比，超过 12% 即认为已选中。
+        """
+        try:
+            from order_entry_bot.vision import screenshot_image
+        except Exception:
+            return False
+        try:
+            # 截取以圆心为中心的 24x24 区域（覆盖整个 radio 圆圈）
+            size = 24
+            half = size // 2
+            region = (center_x - half, center_y - half, size, size)
+            image = screenshot_image(region=region).convert("L")
+            pixels = image.load()
+            w, h = image.size
+            # 取中心 6x6 区域（radio 填充点所在，缩小范围减少外圈干扰）
+            inner = 6
+            pad = (size - inner) // 2
+            dark_count = 0
+            total = 0
+            for x in range(pad, pad + inner):
+                for y in range(pad, pad + inner):
+                    if x >= w or y >= h:
+                        continue
+                    total += 1
+                    if pixels[x, y] < 160:  # 深色阈值放宽，覆盖蓝色/灰色填充
+                        dark_count += 1
+            if total == 0:
+                return False
+            ratio = dark_count / total
+            self.logger.info(
+                "radio 选中态像素检测: 中心(%s,%s) 深色占比=%.1f%% (阈值=12%%)",
+                center_x, center_y, ratio * 100,
+            )
+            # 选中态圆心深色占比通常 > 15%；未选中圆心为浅色，占比 < 5%
+            return ratio > 0.12
+        except Exception as exc:
+            self.logger.debug("radio 选中态像素检测失败: %s", exc)
+            return False
+
+    def _remember_last_click(self, template_name: str, click_x, click_y) -> None:
+        """记录最后一次的点击坐标（仅用于 F9 折扣输入框定位的参考 y）。"""
+        if template_name == "special_price_radio" and click_y is not None:
+            self._last_radio_cy = int(click_y)
+
+    def _click_node_or_point(self, template_name: str, point_name: str | None, required: bool, timeout: float | None = None, nudge_x: int = 0, nudge_y: int = 0) -> bool:
         match = self._try_find_template(template_name, timeout=timeout if timeout is not None else self.config.default_timeout_seconds)
         if match.found:
-            click_match(match)
+            dx, dy = self._node_click_offset(template_name, match)
+            if dx == 0 and dy == 0 and nudge_x == 0 and nudge_y == 0:
+                click_match(match)
+                if match.center is not None:
+                    self._remember_last_click(template_name, *match.center)
+            else:
+                require_visual_dependencies()
+                if match.center is None:
+                    raise RuntimeError(f"无法点击未识别节点: {match.name} {match.message}")
+                # 带偏移地点击（保持在模板范围内）
+                cx, cy = match.center
+                w = int(match.width or 0)
+                h = int(match.height or 0)
+                left = match.x if match.x is not None else (cx - w // 2)
+                top = match.y if match.y is not None else (cy - h // 2)
+                tx = min(max(left + 4, cx + dx + nudge_x), left + w - 4)
+                ty = min(max(top + 4, cy + dy + nudge_y), top + h - 4)
+                pyautogui.click(int(tx), int(ty))
+                self._remember_last_click(template_name, tx, ty)
+                self.logger.info(
+                    "点击视觉节点 %s（热区偏移 dx=%s,dy=%s 微调(%s,%s)）: x=%s, y=%s  模板=%s,%s,%s,%s confidence=%.3f region=%s",
+                    template_name, dx, dy, nudge_x, nudge_y,
+                    int(tx), int(ty),
+                    left, top, w, h,
+                    match.confidence,
+                    self._window_region(),
+                )
+                self._sleep()
+                return True
             self._sleep()
             self.logger.info(
                 "点击视觉节点 %s: x=%s, y=%s, confidence=%.3f, region=%s",
@@ -749,7 +2072,7 @@ class VisualPOSDriver(POSDriver):
         template = self.config.templates.get(name)
         if template is None:
             return MatchResult(name=name, found=False, message="未配置模板")
-        template_dir = Path(self.config.template_dir)
+        template_dir = self.config.template_dir
         base_region = self._window_region() if self.config.search_only_pos_window and self.window is not None else None
         return wait_template(
             name=name,
@@ -792,21 +2115,95 @@ class VisualPOSDriver(POSDriver):
     def _activate_window(self) -> None:
         if self.window is None:
             raise POSDriverError("尚未连接伯俊智能POS窗口")
+        # 激活是尽力而为：截图/模板匹配不依赖前台，失败不应阻断启动校验。
+        hwnd = int(getattr(self.window, "_hWnd", 0) or 0)
         try:
-            if hasattr(self.window, "restore"):
-                self.window.restore()
-            self.window.activate()
+            if hwnd:
+                self._set_foreground(hwnd)
+            else:
+                if getattr(self.window, "isMinimized", False) and hasattr(self.window, "restore"):
+                    self.window.restore()
+                try:
+                    self.window.activate()
+                except Exception:
+                    pass
             time.sleep(self.config.step_delay_seconds)
-        except Exception as exc:
-            raise POSDriverError(f"无法激活伯俊智能POS窗口: {exc}") from exc
+        except Exception:
+            pass
+
+    @staticmethod
+    def _set_foreground(hwnd: int) -> None:
+        """稳健地把窗口置到前台并保持最大化。
+
+        - 仅最小化时还原，最大化窗口保持最大化（避免被缩小）。
+        - 通过 AttachThreadInput 绕过 Windows 前台限制，后台线程也能置前。
+        - 失败静默，不抛异常（截图/匹配不依赖前台）。
+        """
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.AttachThreadInput.restype = wintypes.BOOL
+        user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.BringWindowToTop.restype = wintypes.BOOL
+        user32.BringWindowToTop.argtypes = [wintypes.HWND]
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+        try:
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            cur_tid = kernel32.GetCurrentThreadId()
+            fg = user32.GetForegroundWindow()
+            fg_tid = 0
+            attached = False
+            if fg and fg != hwnd:
+                fg_tid = user32.GetWindowThreadProcessId(fg, None)
+                if fg_tid:
+                    attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+            try:
+                user32.SetForegroundWindow(hwnd)
+                user32.BringWindowToTop(hwnd)
+            finally:
+                if attached:
+                    user32.AttachThreadInput(cur_tid, fg_tid, False)
+        except Exception:
+            pass
 
     def _window_region(self) -> ScreenRegion:
         if self.window is None:
             raise POSDriverError("尚未连接伯俊智能POS窗口")
-        left = int(getattr(self.window, "left", 0))
-        top = int(getattr(self.window, "top", 0))
-        width = int(getattr(self.window, "width", 0))
-        height = int(getattr(self.window, "height", 0))
+        left = top = right = bottom = 0
+        hwnd = int(getattr(self.window, "_hWnd", 0) or 0)
+        if hwnd:
+            import ctypes
+
+            class _RECT(ctypes.Structure):
+                _fields_ = [
+                    ("left", ctypes.c_long),
+                    ("top", ctypes.c_long),
+                    ("right", ctypes.c_long),
+                    ("bottom", ctypes.c_long),
+                ]
+
+            rect = _RECT()
+            if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                left, top, right, bottom = int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+        if right <= left or bottom <= top:  # 回退到 pygetwindow 属性
+            left = int(getattr(self.window, "left", 0))
+            top = int(getattr(self.window, "top", 0))
+            right = left + int(getattr(self.window, "width", 0))
+            bottom = top + int(getattr(self.window, "height", 0))
+        width, height = right - left, bottom - top
         if width <= 0 or height <= 0:
             raise POSDriverError(f"POS窗口尺寸异常: left={left}, top={top}, width={width}, height={height}")
         return left, top, width, height

@@ -222,3 +222,4 @@ __marimo__/
 
 .codeflicker/
 .pytest_cache/
+.DS_Store

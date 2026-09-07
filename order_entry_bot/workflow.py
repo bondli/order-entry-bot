@@ -78,6 +78,9 @@ class OrderEntryWorkflow:
 
         processed_indexes = 0
         try:
+            # 注入停止检查回调，让 driver 在重试循环中能及时响应停止
+            if hasattr(self.driver, "should_stop"):
+                self.driver.should_stop = self._stop_event.is_set
             self._emit("正在连接并校验伯俊智能POS收银页面")
             self.driver.connect()
             self.driver.prepare_cashier()
@@ -206,6 +209,14 @@ class OrderEntryWorkflow:
             event(f"订单 {order.order_no} 录入成功")
             return self._finish(result)
         except Exception as exc:
+            # 用户主动停止：标记为跳过，不作为失败
+            if self._stop_event.is_set() or (isinstance(exc, POSDriverError) and "用户停止" in str(exc)):
+                self.logger.info("订单 %s 在步骤 %s 被用户停止", order.order_no, step)
+                result.status = OrderStatus.SKIPPED
+                result.failed_step = "用户停止"
+                result.error = "用户主动停止"
+                event(f"订单 {order.order_no} 被停止")
+                return self._finish(result)
             self.logger.exception("订单 %s 在步骤 %s 失败", order.order_no, step)
             result.status = OrderStatus.FAILED
             result.failed_step = step
