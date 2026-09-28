@@ -11,6 +11,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from .config import AppConfig, load_config
 from .driver_factory import create_driver
+from .entry_status import filter_pending_orders, load_status_map, status_path as entry_status_path
 from .excel_reader import OrderExcelError, load_orders
 from .logger import setup_logging
 from .models import Order, OrderResult, OrderStatus
@@ -46,6 +47,7 @@ class OrderEntryApp(tk.Tk):
         self.success_count = 0
         self.failed_count = 0
         self.skipped_count = 0
+        self.item_not_found_count = 0
         self.started_monotonic: float | None = None
 
         self.excel_var = tk.StringVar(value="")
@@ -218,12 +220,24 @@ class OrderEntryApp(tk.Tk):
         try:
             excel_path = Path(path)
             self.orders, summary = load_orders(excel_path)
+            # 断点续传：再叠加 outputs/entry_status.json 这条权威状态通道，
+            # 把已经成功录入过的订单从本次队列里剔除，省掉手工删行的步骤。
+            status_map = load_status_map(entry_status_path(_load_app_config().output_dir))
+            pending, completed = filter_pending_orders(self.orders, status_map)
+            self.orders = pending
             size = excel_path.stat().st_size if excel_path.exists() else 0
-            self.total_orders = summary.order_count
+            self.total_orders = len(pending)
             self.file_size_var.set(f"文件大小：{_format_size(size)}")
-            self.order_count_var.set(f"订单数量：{summary.order_count}")
-            self.processed_var.set(f"已处理 0 / {summary.order_count}")
-            self._append_log(f"成功解析 Excel，共 {summary.order_count} 条订单，{summary.item_count} 个商品", "success")
+            self.order_count_var.set(f"订单数量：{len(pending)}")
+            self.processed_var.set(f"已处理 0 / {len(pending)}")
+            self._append_log(f"成功解析 Excel，共 {len(pending)} 条订单，{summary.item_count} 个商品", "success")
+            if completed:
+                self._append_log(
+                    f"断点续传：已跳过 {len(completed)} 条此前录入成功的订单（来源："
+                    + "、".join(sorted(set(completed.values())))
+                    +                     "）",
+                    "warning",
+                )
             for warning in summary.warnings:
                 self._append_log(f"Excel 警告：{warning}", "warning")
             return True
@@ -300,6 +314,7 @@ class OrderEntryApp(tk.Tk):
         self.success_count = 0
         self.failed_count = 0
         self.skipped_count = 0
+        self.item_not_found_count = 0
         self.started_monotonic = time.monotonic()
         self.progress.configure(value=0)
         self.current_status_var.set("运行中")
@@ -341,6 +356,8 @@ class OrderEntryApp(tk.Tk):
                 logger=logger,
                 progress_callback=lambda msg: self.queue.put(("log", msg)),
                 result_callback=lambda result: self.queue.put(("result", result)),
+                # 传入源 Excel，批次结束后回写「录单状态」列，便于人工核对与续传
+                source_path=self.excel_var.get().strip() or None,
             )
             self.queue.put(("log", f"日志文件: {log_path}"))
             results = self.workflow.run(self.orders)
@@ -386,6 +403,11 @@ class OrderEntryApp(tk.Tk):
                     else:
                         self.current_status_var.set("已完成")
                         self._append_log(f"完成，结果 {len(results)} 条", "success")
+                        if self.item_not_found_count:
+                            self._append_log(
+                                f"其中 {self.item_not_found_count} 单因条码查不到被跳过，需人工处理",
+                                "warning",
+                            )
                     self._set_action_state("idle")
                 elif kind == "error":
                     self.current_status_var.set("失败")
@@ -409,7 +431,15 @@ class OrderEntryApp(tk.Tk):
             self.current_status_var.set("失败")
         elif result.status == OrderStatus.SKIPPED:
             self.skipped_count += 1
-        processed = self.success_count + self.failed_count + self.skipped_count
+        elif result.status == OrderStatus.ITEM_NOT_FOUND:
+            self.item_not_found_count += 1
+            self.current_status_var.set("条码查不到，已跳过")
+        processed = (
+            self.success_count
+            + self.failed_count
+            + self.skipped_count
+            + self.item_not_found_count
+        )
         self._update_progress_numbers(processed)
 
     def _update_progress_numbers(self, processed: int) -> None:

@@ -7,8 +7,16 @@ from datetime import datetime
 from pathlib import Path
 from time import monotonic
 
+from .excel_reader import write_status_column
+from .entry_status import (
+    filter_pending_orders,
+    load_status_map,
+    record_status,
+    status_label_for,
+    status_path as entry_status_path,
+)
 from .models import Order, OrderResult, OrderStatus
-from .pos_driver.base import POSDriver, POSDriverError
+from .pos_driver.base import ItemLookupError, POSDriver, POSDriverError
 from .result_writer import write_results
 from .screenshots import capture_screenshot
 
@@ -28,6 +36,7 @@ class OrderEntryWorkflow:
         logger: logging.Logger | None = None,
         progress_callback: ProgressCallback | None = None,
         result_callback: ResultCallback | None = None,
+        source_path: str | Path | None = None,
     ) -> None:
         self.driver = driver
         self.output_dir = Path(output_dir)
@@ -35,6 +44,8 @@ class OrderEntryWorkflow:
         self.logger = logger or logging.getLogger(__name__)
         self.progress_callback = progress_callback
         self.result_callback = result_callback
+        # 源订单 Excel 路径：批次结束后用于回写「录单状态」列（断点续传的可读镜像）。
+        self.source_path = Path(source_path) if source_path else None
         self._pause_event = threading.Event()
         self._pause_event.set()
         self._stop_event = threading.Event()
@@ -68,6 +79,8 @@ class OrderEntryWorkflow:
         results: list[OrderResult] = []
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.screenshot_dir.mkdir(parents=True, exist_ok=True)
+        # 断点续传用的权威状态文件：每完成一单就落盘，中途崩溃也不丢进度
+        status_file = entry_status_path(self.output_dir)
         batch_started_at = datetime.now()
         batch_start_monotonic = monotonic()
         total_items = sum(order.item_count for order in orders)
@@ -98,6 +111,9 @@ class OrderEntryWorkflow:
                 if self.result_callback:
                     self.result_callback(result)
                 write_results(results, self.output_dir)
+                # 立刻记录状态：即使随后批次失败/被停止，已成功的订单也已被标记，
+                # 下次重新上传同一文件时会自动跳过。
+                self._record_status(status_file, result.order_no, status_label_for(result))
                 if result.status == OrderStatus.FAILED:
                     self._emit("关键步骤失败，已按要求终止本次批量录单")
                     break
@@ -110,13 +126,19 @@ class OrderEntryWorkflow:
                 self.driver.close()
             finally:
                 self._record_skipped_orders(orders, results, processed_indexes)
+                # 补记未启动订单的状态，并把状态列回写到源 Excel（尽力而为）
+                for result in results:
+                    self._record_status(status_file, result.order_no, status_label_for(result))
+                self._write_status_back(status_file)
                 success_count = sum(1 for item in results if item.status == OrderStatus.SUCCESS)
                 failed_count = sum(1 for item in results if item.status == OrderStatus.FAILED)
                 skipped_count = sum(1 for item in results if item.status == OrderStatus.SKIPPED)
+                not_found_count = sum(1 for item in results if item.status == OrderStatus.ITEM_NOT_FOUND)
                 elapsed = monotonic() - batch_start_monotonic
                 self._emit(
                     f"批次结束: end={datetime.now():%Y-%m-%d %H:%M:%S}, elapsed={elapsed:.1f}s, "
-                    f"total_orders={len(orders)}, success={success_count}, failed={failed_count}, skipped={skipped_count}"
+                    f"total_orders={len(orders)}, success={success_count}, failed={failed_count}, "
+                    f"skipped={skipped_count}, item_not_found={not_found_count}"
                 )
         return results
 
@@ -149,6 +171,41 @@ class OrderEntryWorkflow:
         if added_count:
             self._emit(f"已补记 {added_count} 条未开始订单为 skipped")
             write_results(results, self.output_dir)
+
+    def _record_status(self, status_file: Path, order_no: str, status_text: str) -> None:
+        """把单条订单状态写入断点续传状态文件。
+
+        这是"重新上传时自动跳过已成功订单"的权威依据。写失败只记警告，
+        绝不打断录单主流程。
+        """
+
+        try:
+            record_status(status_file, order_no, status_text)
+        except Exception as exc:
+            self.logger.warning("写入录单状态失败（不影响录单）: %s", exc)
+
+    def _write_status_back(self, status_file: Path) -> None:
+        """批次结束后把录单状态回写到源订单 Excel 的「录单状态」列。
+
+        这是给操作员看的可读镜像；权威记录始终在 entry_status.json 里，
+        因此回写失败（例如 Excel 正被打开）不影响断点续传。
+        """
+
+        if self.source_path is None:
+            return
+        try:
+            status_map = load_status_map(status_file)
+            written = write_status_column(self.source_path, status_map)
+            if written:
+                self._emit(f"已把 {written} 条订单的录单状态回写到「{self.source_path.name}」")
+        except PermissionError:
+            self.logger.warning("订单 Excel 被占用，跳过状态列回写: %s", self.source_path)
+            self._emit(
+                f"「{self.source_path.name}」正被其他程序占用，已跳过状态列回写。"
+                "状态已记录在 outputs/entry_status.json，重新上传时仍会自动跳过已成功订单。"
+            )
+        except Exception as exc:
+            self.logger.warning("回写录单状态列失败（不影响断点续传）: %s", exc)
 
     def _run_one(self, order: Order, index: int, total: int) -> OrderResult:
         result = OrderResult(
@@ -207,6 +264,24 @@ class OrderEntryWorkflow:
 
             result.status = OrderStatus.SUCCESS
             event(f"订单 {order.order_no} 录入成功")
+            return self._finish(result)
+        except ItemLookupError as exc:
+            # 条码在 POS 中查不到：跳过该单（不中止批次），并清空购物车避免残留污染下一单。
+            self.logger.warning("订单 %s 在步骤 %s 条码查不到，跳过该单: %s", order.order_no, step, exc)
+            result.status = OrderStatus.ITEM_NOT_FOUND
+            result.failed_step = step
+            result.error = str(exc)
+            event(f"订单 {order.order_no} 条码查不到，已跳过：{exc}")
+            try:
+                self.driver.reset_order()
+                event("已清空购物车，继续处理下一单")
+            except Exception as reset_exc:
+                # 清空失败意味着 POS 中残留本单商品，继续录单会污染后续订单，按致命错误处理。
+                self.logger.exception("订单 %s 清空购物车失败", order.order_no)
+                result.status = OrderStatus.FAILED
+                result.failed_step = "清空购物车"
+                result.error = f"{exc}；清空购物车失败: {reset_exc}"
+                event(f"清空购物车失败，终止批次: {reset_exc}")
             return self._finish(result)
         except Exception as exc:
             # 用户主动停止：标记为跳过，不作为失败

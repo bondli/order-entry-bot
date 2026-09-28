@@ -10,6 +10,14 @@ class POSDriverError(RuntimeError):
     """当 POS 自动化步骤失败时抛出。"""
 
 
+class ItemLookupError(POSDriverError):
+    """条码在 POS 中查询不到（商品不存在/回车后未加入待售列表）。
+
+    与一般 POSDriverError 区分：调用方应将该订单标记为跳过并继续处理后续订单，
+    而不是中止整批。抛出前通常已记录的购物车状态可能需要清理（见 reset_order）。
+    """
+
+
 @dataclass(frozen=True)
 class POSNodeSnapshot:
     name: str
@@ -60,6 +68,14 @@ class POSDriver(ABC):
     @abstractmethod
     def select_all_items(self) -> None:
         """全选已录入的商品行。"""
+
+    @abstractmethod
+    def reset_order(self) -> None:
+        """清空当前单据已录入的商品行（用于跳过订单后清理残留）。
+
+        实现要求：若当前单据本就没有商品，应静默返回而不是报错。
+        失败时抛出 POSDriverError，调用方应将本次批次视为致命错误。
+        """
 
     @abstractmethod
     def change_order_total(self, order: Order) -> None:

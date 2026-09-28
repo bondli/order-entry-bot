@@ -13,6 +13,8 @@ class OrderStatus(str, Enum):
     SUCCESS = "success"
     FAILED = "failed"
     SKIPPED = "skipped"
+    # 条码在 POS 中查询不到：跳过该单（不中止批次），需人工/换单处理
+    ITEM_NOT_FOUND = "item_not_found"
 
 
 @dataclass(frozen=True)
@@ -33,6 +35,9 @@ class Order:
     payment_method: str
     items: tuple[OrderItem, ...]
     source_first_row: int
+    # 订单 Excel 中「录单状态」列的原始文本（可选列，没有则为空字符串）。
+    # 用于重新上传时跳过已成功的订单（断点续传）。
+    entry_status: str = ""
 
     @property
     def requires_print(self) -> bool:
@@ -65,3 +70,5 @@ class ImportSummary:
     order_count: int
     item_count: int
     warnings: tuple[str, ...] = ()
+    # 解析时被「录单状态」列标记为已成功、因而未纳入待录队列的订单数
+    completed_order_count: int = 0
