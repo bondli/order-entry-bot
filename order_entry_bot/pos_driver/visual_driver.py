@@ -30,6 +30,7 @@ from order_entry_bot.vision import (
     find_template_in_image,
     find_template_with_static_fallback,
     require_visual_dependencies,
+    resource_base,
     resolve_template_file,
     scaled_point_in_region,
     screenshot_image,
@@ -77,6 +78,8 @@ class VisualPOSDriver(POSDriver):
         self._last_radio_cy: int | None = None
         # 用户模板采集元数据（metadata.json）；None = 还没加载
         self._template_metadata: dict | None = None
+        # 打包资源自带模板的采集元数据（assets/templates/metadata.json）
+        self._bundled_template_metadata: dict | None = None
         self._legacy_discovery_attempted = False
         # 由 workflow 注入的停止检查回调，返回 True 表示用户已请求停止
         self.should_stop: Callable[[], bool] | None = None
@@ -233,6 +236,16 @@ class VisualPOSDriver(POSDriver):
             self._template_metadata = load_template_metadata(user_template_dir())
         return self._template_metadata
 
+    def _get_bundled_template_metadata(self) -> dict:
+        """仓库/打包自带的 assets/templates/metadata.json（实机截取的模板参考）。"""
+        if self._bundled_template_metadata is None:
+            try:
+                bundled_dir = resource_base() / "assets" / "templates"
+                self._bundled_template_metadata = load_template_metadata(bundled_dir)
+            except Exception:
+                self._bundled_template_metadata = {"version": 1, "templates": {}}
+        return self._bundled_template_metadata
+
     def _window_dpi(self) -> int | None:
         """当前 POS 窗口的 DPI；拿不到（没有窗口句柄）时返回 None（不缩放）。"""
 
@@ -263,7 +276,12 @@ class VisualPOSDriver(POSDriver):
         # 用户目录里有同名模板 → 使用 metadata.json（含旧模板自动校准结果）
         if (user_template_dir() / filename).exists():
             return get_template_reference_dpi(self._get_template_metadata(), filename)
-        # 仓库自带模板（参考视频 2880×1800 ≈ 1440×900@200% → 192 DPI）
+        # 仓库自带模板：读取 assets/templates/metadata.json 的采集 DPI
+        # （实机截取的模板为 144 DPI）。没有记录时才退回 config 的基准。
+        bundled = get_template_reference_dpi(self._get_bundled_template_metadata(), filename)
+        if bundled:
+            return bundled
+        # 兜底：旧的视频模板基准（2880×1800 ≈ 1440×900@200% → 192 DPI）
         try:
             reference = float(self.config.template_reference_dpi or 0)
         except (TypeError, ValueError):

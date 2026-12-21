@@ -27,6 +27,7 @@ from order_entry_bot.pos_driver.base import ItemLookupError, POSDriverError, POS
 from order_entry_bot.pos_driver.visual_driver import MatchResult, VisualPOSDriver  # noqa: E402
 
 VIDEO_ONE_ITEM = Path(__file__).resolve().parents[1] / "docs" / "1订单1商品.mp4"
+FIXTURE_CLEAN_144 = Path(__file__).resolve().parent / "fixtures" / "pos_cashier_clean_144dpi.png"
 
 
 class FakeClock:
@@ -97,7 +98,10 @@ def frames():
 
 class TestCashierPageRecognition:
     def test_clean_cashier_page_all_required_nodes_found(self, frames, monkeypatch):
-        driver = _frame_driver(frames[52.0], monkeypatch)
+        # 仓库自带模板已同步为 144 DPI 实机截图 → 用同一实机截屏验证四个收银节点
+        frame = cv2.imread(str(FIXTURE_CLEAN_144))
+        assert frame is not None
+        driver = _frame_driver(frame, monkeypatch)
         snapshots = driver.inspect_cashier_nodes()
         assert snapshots
         assert all(snapshot.found for snapshot in snapshots), snapshots
@@ -452,9 +456,10 @@ class TestDateLabelStaticFallback:
         template_path = Path(__file__).resolve().parents[1] / "assets" / "templates" / "date_label.png"
         template_bgr = cv2.imread(str(template_path))
         assert template_bgr is not None
+        height, width = template_bgr.shape[:2]
         background = template_bgr[2, 2].copy()
         changed = template_bgr.copy()
-        changed[:, 110:] = background  # 抹掉右侧随时间变化的日期数字
+        changed[:, int(width * 0.55):] = background  # 抹掉右侧（模拟内容变化导致整模板失配）
         image = Image.fromarray(cv2.cvtColor(changed, cv2.COLOR_BGR2RGB))
 
         assert not find_template_in_image("date_label", template_path, 0.80, image).found
@@ -470,9 +475,9 @@ class TestDateLabelStaticFallback:
     def test_driver_uses_static_fallback_for_date_label(self, monkeypatch):
         template_path = Path(__file__).resolve().parents[1] / "assets" / "templates" / "date_label.png"
         template_bgr = cv2.imread(str(template_path))
+        height, width = template_bgr.shape[:2]
         changed = template_bgr.copy()
-        changed[:, 110:] = template_bgr[2, 2]
-        height, width = changed.shape[:2]
+        changed[:, int(width * 0.55):] = template_bgr[2, 2]
         driver = VisualPOSDriver(config=POSAutomationConfig())
         _isolate_user_templates(monkeypatch)
         driver.window = SimpleNamespace(left=0, top=0, width=width, height=height)

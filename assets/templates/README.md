@@ -1,25 +1,16 @@
 # POS 视觉模板说明
 
-本目录存放 `伯俊智能POS` 视觉自动化所需的 OpenCV 模板图片。当前模板由 `scripts/extract_video_templates.py` 从 `docs/1订单1商品.mp4`、`docs/1订单2商品.mp4` 自动截取生成，属于初版候选。
+本目录存放 `伯俊智能POS` 视觉自动化所需的 OpenCV 模板图片。当前这套 15 张模板是 2026-12-21 在实机 POS（窗口 1800×1174，Windows 缩放 150% / 144 DPI）上用程序自带的「模板截取」工具逐张截取的，已替代早期由 `scripts/extract_video_templates.py` 从录屏提取的初版视频模板。
 
 模板裁剪原则：**只截稳定内容**。日期数字、订单金额、商品条码/品名、输入框内容等随业务变化的区域一律排除在模板外，否则模板会在日期变化、订单金额变化时失效。
 
-## 重新生成
+## 采集元数据
 
-```bash
-python scripts/extract_video_templates.py
-```
+- `metadata.json`：每张模板的采集 DPI、窗口宽高和截取时间（`reference_dpi=144`），运行时驱动会据此按当前窗口 DPI 自动缩放模板。
+- `video_template_metadata.json`：旧版视频模板的历史来源信息，仅留作参考，已不对应当前这批 PNG。
 
-如需同时输出来源帧方便人工校准：
-
-```bash
-python scripts/extract_video_templates.py --debug-dir assets/templates/sources
-```
-
-生成文件：
-
-- `template_preview.jpg`：模板总览图。
-- `video_template_metadata.json`：模板来源视频、时间点、裁剪比例和像素区域。
+如需重新截取（换缩放比例 / 主题 / 布局），直接运行程序 →「✂ 模板截取」→ 逐张框选保存；
+模板和 metadata.json 会写入用户模板目录，运行时优先于这里的仓库自带模板。
 
 ## 当前模板
 
@@ -27,19 +18,19 @@ python scripts/extract_video_templates.py --debug-dir assets/templates/sources
 | --- | --- |
 | `date_label.png` | 单据日期标签（不含日期数字），OCR 日期选择的定位锚点 |
 | `barcode_input.png` | 左下角“商品搜索”条码/SKU 输入框 |
-| `select_all.png` | 待售商品表格左上角全选 checkbox + 序号表头 |
+| `select_all.png` | 待售商品表格表头全选 checkbox（38×42，仅复选框） |
 | `item_list_row.png` | 首行结算类型单元格（`----无----`），用于商品录入后校验；空列表时不匹配 |
 | `order_total_amount.png` | 右下角“总数量/原金额”标签（不含数字），下单前金额 OCR 区域锚点 |
 | `total_discount.png` | 底部总额折扣/F9 区域 |
 | `batch_discount_dialog.png` | 多商品批量改折扣提示文本“您选择了多行明细”，用于门控确定按钮点击 |
 | `batch_discount_confirm.png` | 多商品批量改折扣提示框确定按钮 |
 | `special_price_radio.png` | 改折扣弹框中的第二个 radio：特价 |
-| `discount_value_input.png` | 特价标签 + 金额输入框（点击时输入框为空，以空输入框状态截取） |
+| `discount_value_input.png` | 特价金额输入框（空状态） |
 | `discount_confirm.png` | 改折扣弹框中的确定按钮 |
 | `checkout.png` | 右下角“收银/F5”文本（不含数量金额数字） |
 | `member_cancel.png` | VIP 绑定页面取消按钮候选；当前流程优先按 `ESC` |
 | `cashier_confirm.png` | 收银弹窗标题栏；当前流程优先按 `Enter` |
-| `print_dialog.png` | 收银付款面板“重付”按钮（付款完成状态）；Windows 打印框需在实机补截 |
+| `print_dialog.png` | 收银付款面板“重付”按钮（付款完成状态）；开启自动打印时 Windows 打印框另行检测 |
 
 ## 实机复核重点
 

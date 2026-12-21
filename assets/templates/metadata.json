@@ -1,0 +1,95 @@
+{
+  "version": 1,
+  "templates": {
+    "date_label.png": {
+      "reference_dpi": 144.0,
+      "window_width": 1798,
+      "window_height": 1172,
+      "captured_at": "2026-12-21T13:57:32"
+    },
+    "barcode_input.png": {
+      "reference_dpi": 144.0,
+      "window_width": 1798,
+      "window_height": 1172,
+      "captured_at": "2026-12-21T13:58:13"
+    },
+    "select_all.png": {
+      "reference_dpi": 144.0,
+      "window_width": 1798,
+      "window_height": 1172,
+      "captured_at": "2026-12-21T13:58:40"
+    },
+    "item_list_row.png": {
+      "reference_dpi": 144.0,
+      "window_width": 1798,
+      "window_height": 1172,
+      "captured_at": "2026-12-21T15:38:24"
+    },
+    "order_total_amount.png": {
+      "reference_dpi": 144.0,
+      "window_width": 1798,
+      "window_height": 1172,
+      "captured_at": "2026-12-21T15:36:06"
+    },
+    "total_discount.png": {
+      "reference_dpi": 144.0,
+      "window_width": 1798,
+      "window_height": 1172,
+      "captured_at": "2026-12-21T15:36:46"
+    },
+    "checkout.png": {
+      "reference_dpi": 144.0,
+      "window_width": 1798,
+      "window_height": 1172,
+      "captured_at": "2026-12-21T15:37:03"
+    },
+    "batch_discount_dialog.png": {
+      "reference_dpi": 144.0,
+      "window_width": 1798,
+      "window_height": 1172,
+      "captured_at": "2026-12-21T15:39:47"
+    },
+    "batch_discount_confirm.png": {
+      "reference_dpi": 144.0,
+      "window_width": 1798,
+      "window_height": 1172,
+      "captured_at": "2026-12-21T15:39:55"
+    },
+    "special_price_radio.png": {
+      "reference_dpi": 144.0,
+      "window_width": 1798,
+      "window_height": 1172,
+      "captured_at": "2026-12-21T15:41:45"
+    },
+    "discount_value_input.png": {
+      "reference_dpi": 144.0,
+      "window_width": 1798,
+      "window_height": 1172,
+      "captured_at": "2026-12-21T15:41:52"
+    },
+    "discount_confirm.png": {
+      "reference_dpi": 144.0,
+      "window_width": 1798,
+      "window_height": 1172,
+      "captured_at": "2026-12-21T15:42:00"
+    },
+    "member_cancel.png": {
+      "reference_dpi": 144.0,
+      "window_width": 1798,
+      "window_height": 1172,
+      "captured_at": "2026-12-21T15:42:54"
+    },
+    "cashier_confirm.png": {
+      "reference_dpi": 144.0,
+      "window_width": 1798,
+      "window_height": 1172,
+      "captured_at": "2026-12-21T15:43:58"
+    },
+    "print_dialog.png": {
+      "reference_dpi": 144.0,
+      "captured_at": "2026-12-21T15:44:06",
+      "window_width": 1798,
+      "window_height": 1172
+    }
+  }
+}

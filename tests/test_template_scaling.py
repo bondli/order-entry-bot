@@ -25,19 +25,14 @@ from order_entry_bot.template_metadata import (  # noqa: E402
 )
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets" / "templates"
-VIDEO = Path(__file__).resolve().parents[1] / "docs" / "1订单1商品.mp4"
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "pos_cashier_clean_144dpi.png"
 
 
 def _load_frame(second: float):
-    cap = cv2.VideoCapture(str(VIDEO))
-    if not cap.isOpened():
-        pytest.skip("无法打开参考视频")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30
-    cap.set(cv2.CAP_PROP_POS_FRAMES, int(second * fps))
-    ok, frame = cap.read()
-    cap.release()
-    if not ok or frame is None:
-        pytest.skip("无法读取参考视频帧")
+    """加载 144 DPI 的实机截屏（参数保留以兼容旧调用；仓库模板已改为实机截图）。"""
+    frame = cv2.imread(str(FIXTURE))
+    if frame is None:
+        pytest.skip("无法读取 144 DPI 实机截屏 fixture")
     return frame
 
 
@@ -102,12 +97,13 @@ def _dpi_driver(tmp_path, dpi: int = 144, frame=None):
 
 
 class TestTemplateScaleFactor:
-    def test_bundled_templates_use_reference_192_dpi(self, tmp_path, monkeypatch):
+    def test_bundled_templates_use_metadata_reference_144_dpi(self, tmp_path, monkeypatch):
+        """assets/templates/metadata.json 记录实机模板为 144 DPI → 96 DPI 窗口缩放 96/144。"""
         monkeypatch.setattr(vd, "user_template_dir", lambda: tmp_path)
-        monkeypatch.setattr(vd, "get_window_dpi", lambda hwnd: 144)
+        monkeypatch.setattr(vd, "get_window_dpi", lambda hwnd: 96)
         driver = _dpi_driver(tmp_path)
-        assert driver._template_scale_factor("barcode_input") == pytest.approx(144 / 192)
-        assert driver._template_scale_factor("checkout") == pytest.approx(0.75)
+        assert driver._template_scale_factor("barcode_input") == pytest.approx(96 / 144)
+        assert driver._template_scale_factor("checkout") == pytest.approx(96 / 144)
 
     def test_user_template_uses_recorded_capture_dpi(self, tmp_path, monkeypatch):
         (tmp_path / "barcode_input.png").write_bytes(b"fake-png")
@@ -116,8 +112,9 @@ class TestTemplateScaleFactor:
         monkeypatch.setattr(vd, "get_window_dpi", lambda hwnd: 144)
         driver = _dpi_driver(tmp_path)
         assert driver._template_scale_factor("barcode_input") == pytest.approx(144 / 96)
-        # 用户目录里没有同名文件（date_label）→ 仍按仓库模板基准 192
-        assert driver._template_scale_factor("date_label") == pytest.approx(0.75)
+        # 用户目录里没有同名文件（date_label）→ 用仓库模板 metadata 的 144 DPI
+        # 当前 DPI 也是 144 → 不需要缩放
+        assert driver._template_scale_factor("date_label") is None
 
     def test_legacy_templates_fall_back_to_legacy_dpi(self, tmp_path, monkeypatch):
         (tmp_path / "barcode_input.png").write_bytes(b"fake-png")
@@ -152,11 +149,11 @@ class TestTemplateScaleFactor:
 
 
 class TestScaledMatchingOnDifferentDpiFrames:
-    @pytest.mark.parametrize("dpi", [144, 96])
+    @pytest.mark.parametrize("dpi", [120, 96])
     def test_required_nodes_match_after_dpi_scaling(self, tmp_path, monkeypatch, dpi):
-        """把 2880×1800 参考帧缩成 0.75× / 0.5× 模拟 144 / 96 DPI 的屏幕：
+        """把 144 DPI 实机截屏缩成 120/96 DPI 的屏幕：
         不缩放模板匹配不上；按 DPI 比例缩放后全部命中。"""
-        scale = dpi / 192.0
+        scale = dpi / 144.0
         frame = _scaled_frame(_load_frame(52.0), scale)
         height, width = frame.shape[:2]
         driver = VisualPOSDriver(config=POSAutomationConfig())
@@ -197,7 +194,7 @@ class TestLegacyTemplateDiscovery:
             shutil.copyfile(ASSETS / f"{name}.png", tmp_path / f"{name}.png")
         assert not metadata_path(tmp_path).exists()
 
-        frame = _scaled_frame(_load_frame(52.0), 0.75)  # 当前屏幕 = 144 DPI
+        frame = _load_frame(52.0)  # 实机截屏本身就是 144 DPI
         height, width = frame.shape[:2]
         driver = VisualPOSDriver(config=POSAutomationConfig())
         driver.window = SimpleNamespace(left=0, top=0, width=width, height=height, _hWnd=12345)
@@ -216,16 +213,17 @@ class TestLegacyTemplateDiscovery:
         driver._ensure_legacy_template_scaling()
 
         saved = load_template_metadata(tmp_path)
-        assert saved.get("legacy_reference_dpi") == 192.0
-        assert driver._template_metadata.get("legacy_reference_dpi") == 192.0
-        assert driver._template_scale_factor("barcode_input") == pytest.approx(0.75)
+        assert saved.get("legacy_reference_dpi") == 144.0
+        assert driver._template_metadata.get("legacy_reference_dpi") == 144.0
+        # 当前窗口 144 DPI 与校准出的模板参考 DPI 144 相同 → 无需缩放
+        assert driver._template_scale_factor("barcode_input") is None
         matches = driver._match_window_templates(["date_label", "barcode_input", "total_discount", "checkout"])
         assert all(match.found for match in matches.values()), matches
 
     def test_discovery_does_not_run_twice_in_same_driver(self, tmp_path, monkeypatch):
         for name in ("barcode_input", "total_discount", "checkout", "date_label"):
             shutil.copyfile(ASSETS / f"{name}.png", tmp_path / f"{name}.png")
-        frame = _scaled_frame(_load_frame(52.0), 0.75)
+        frame = _load_frame(52.0)
         height, width = frame.shape[:2]
         driver = VisualPOSDriver(config=POSAutomationConfig())
         driver.window = SimpleNamespace(left=0, top=0, width=width, height=height, _hWnd=12345)
@@ -254,7 +252,7 @@ class TestTemplateCacheInvalidation:
         target = tmp_path / "barcode_input.png"
         shutil.copyfile(src, target)
         first = vision._load_template_bgr(target)
-        assert first.shape[:2] == (108, 581)
+        assert first.shape[:2] == (75, 369)
         # 模拟「模板截取」覆盖同名文件：换一张不同尺寸的模板
         smaller = cv2.resize(first, (300, 60), interpolation=cv2.INTER_AREA)
         tmp_file = target.with_name("new.png")
