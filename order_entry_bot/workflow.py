@@ -94,6 +94,10 @@ class OrderEntryWorkflow:
             # 注入停止检查回调，让 driver 在重试循环中能及时响应停止
             if hasattr(self.driver, "should_stop"):
                 self.driver.should_stop = self._stop_event.is_set
+            # 注入 GUI 运行日志回调：F5 预提交 / 首次回车支付 / 二次回车结单等
+            # 关键节点由 driver 通过它推到界面日志框（普通 logger 信息只写文件）。
+            if hasattr(self.driver, "progress_callback"):
+                self.driver.progress_callback = self.progress_callback
             self._emit("正在连接并校验伯俊智能POS收银页面")
             self.driver.connect()
             self.driver.prepare_cashier()

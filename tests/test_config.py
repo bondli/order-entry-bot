@@ -97,8 +97,56 @@ class TestConfigRoundTrip:
         assert config.pos.skip_checkout_amount_reverify is True
         assert config.pos.optional_node_timeout_seconds == 2.0
         assert config.pos.dialog_detect_timeout_seconds == 1.5
+        # 录单后收银页就绪等待 / 打印框轮询等待
+        assert config.pos.cashier_ready_timeout_seconds == 6.0
+        assert config.pos.post_checkout_ready_timeout_seconds == 8.0
+        assert config.pos.print_dialog_wait_seconds == 5.0
+        assert config.pos.print_dialog_title_keywords
+        # 改价后的校验：轮询金额小区域，不再等 10s 模板兜底
+        assert config.pos.discount_verify_timeout_seconds == 3.0
+        assert config.pos.discount_confirm_timeout_seconds <= 1.0
+        assert config.pos.dialog_ocr_region is None
+        # DPI 自适应模板缩放：仓库模板基准 192 DPI（2880×1800 视频 ≈ 1440×900@200%）
+        assert config.pos.template_scaling_enabled is True
+        assert config.pos.template_reference_dpi == 192.0
+        assert config.pos.template_scale_discovery is True
+        assert config.pos.template_scale_min == 0.35
+        assert config.pos.template_scale_max == 2.5
+        assert config.pos.templates["date_label"].reference_dpi is None
+        # 同屏并排布局：默认启用「贴靠 POS 右侧」
+        assert config.window_layout == "right_of_pos"
+        assert config.window_layout_gap_px == 12
+        assert config.window_layout_margin_px == 8
+        assert config.window_layout_min_width_px == 1100
+        assert config.window_layout_min_height_px == 720
         assert "date_label" in config.pos.templates
         assert "barcode_input" in config.pos.points
+
+    def test_layout_configuration_round_trip(self, tmp_path):
+        path = tmp_path / "local.json"
+        path.write_text(
+            '{"window_layout": "off", "window_layout_gap_px": 4, "window_layout_min_width_px": 900, '
+            '"pos": {"cashier_ready_timeout_seconds": 12, "discount_verify_timeout_seconds": 1.5}}',
+            encoding="utf-8",
+        )
+        config = load_config(path)
+        assert config.window_layout == "off"
+        assert config.window_layout_gap_px == 4
+        assert config.window_layout_min_width_px == 900
+        assert config.window_layout_margin_px == 8  # 未写的字段保持默认
+        assert config.pos.cashier_ready_timeout_seconds == 12
+        assert config.pos.discount_verify_timeout_seconds == 1.5
+
+    def test_template_reference_dpi_override_round_trip(self, tmp_path):
+        path = tmp_path / "local.json"
+        path.write_text(
+            '{"pos": {"template_reference_dpi": 144, '
+            '"templates": {"date_label": {"path": "date_label.png", "threshold": 0.8, "reference_dpi": 96}}}}',
+            encoding="utf-8",
+        )
+        config = load_config(path)
+        assert config.pos.template_reference_dpi == 144
+        assert config.pos.templates["date_label"].reference_dpi == 96
 
     def test_load_missing_file_raises(self, tmp_path):
         with pytest.raises(FileNotFoundError):

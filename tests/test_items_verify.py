@@ -154,3 +154,26 @@ class TestVerifyItemsEndToEnd:
         # 订单只期望一个商品但 POS 表格有两行。
         with pytest.raises(POSDriverError, match="未在POS商品列表中识别到|订单外的条码"):
             driver.verify_items(make_order([("6900000000001", 1)]))
+
+
+class TestItemTableDataLines:
+    def test_header_pos_order_number_is_not_a_product_barcode(self):
+        """实机 bug（2026-12-21）：18% 起的 items OCR 区域会扫到
+        「挂单数：0 POS单号：A626122114qh197620001」这一行，POS 单号会被
+        find_barcode_runs 当成两个条码（62612211、197620001）报成订单外条码。
+        过滤后只有表头（数量…）以下的真实商品行参与校验。
+        """
+        lines = [
+            line("挂单数：0P0S单号：A626122114qh197620001", 198, 223),
+            line("营业员：lly", 440, 224),
+            line("数量", 808, 292),
+            line("6923782057748", 490, 362),
+            line("6941496151071", 490, 438),
+        ]
+        driver = VisualPOSDriver(config=POSAutomationConfig())
+        kept = driver._item_table_data_lines(lines)
+        assert [item.text for item in kept] == ["6923782057748", "6941496151071"]
+        assert [run for item in kept for run in find_barcode_runs(item.text)] == [
+            "6923782057748",
+            "6941496151071",
+        ]

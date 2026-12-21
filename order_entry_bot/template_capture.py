@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import re
+import subprocess
 import time
 import tkinter as tk
 from pathlib import Path
@@ -18,7 +20,9 @@ from typing import Any
 from PIL import Image, ImageGrab, ImageTk
 
 from .config import AppConfig, load_config
+from .template_metadata import load_template_metadata, record_template_capture
 from .vision import resolve_template_file, user_template_dir
+from .window_layout import get_window_dpi
 
 # 模板名 -> 中文说明（顺序即列表展示顺序）
 TEMPLATE_DESCRIPTIONS: dict[str, str] = {
@@ -145,25 +149,11 @@ def _capture_pos_image(config: AppConfig) -> Image.Image:
     except Exception:
         pass
 
-    # 优先抓 BPOS 窗口所在的整块显示器（用户场景：BPOS 全屏占据扩展屏）。
-    # 直接抓显示器物理矩形，比靠窗口矩形更稳，不会漏掉左边/边框。
-    wl, wt, wr, wb = _window_rect(window)
-    left, top, right, bottom = wl, wt, wr, wb
-    mons = _enumerate_monitors()
-    if mons:
-        cx, cy = (wl + wr) // 2, (wt + wb) // 2
-        target = None
-        for m in mons:
-            if m[0] <= cx <= m[2] and m[1] <= cy <= m[3]:
-                target = m
-                break
-        if target is None:
-            # 窗口中心不在任何显示器上，取非主显示器（扩展屏）中位于最上方者
-            non_primary = [m for m in mons if not m[4]]
-            if non_primary:
-                target = min(non_primary, key=lambda m: m[1])
-        if target is not None:
-            left, top, right, bottom, _ = target
+    # 只抓 POS 自身的窗口矩形。
+    # 旧实现优先抓 POS 所在的「整块显示器」——在「本软件在主屏、POS 在扩展屏
+    # 全屏」时没问题；现在改成两者同屏并排（POS 在左、本软件贴靠在右），
+    # 再抓整块显示器就会把本软件的窗口也截进去，所以改为始终按 POS 窗口取景。
+    left, top, right, bottom = _window_rect(window)
 
     # 先截整个虚拟桌面（all_screens=True 不带 bbox 最可靠，能正确处理负坐标外接屏），
     # 再按虚拟屏原点偏移裁剪到目标显示器/窗口矩形。
@@ -410,15 +400,17 @@ class TemplateCaptureDialog(tk.Toplevel):
             self.config = load_config(None)
         except Exception:
             self.config = load_config(None)
+        self._template_metadata = load_template_metadata(user_template_dir())
 
         tk.Label(self, text="从真实 POS 收银页面截取模板", font=("Arial", 14, "bold")).pack(anchor=tk.W, padx=18, pady=(16, 4))
         tk.Label(
             self,
             text=(
-                "1. 先把“伯俊智能POS”打开并全屏停留在收银页面\n"
+                "1. 先把“伯俊智能POS”打开并停留在收银页面\n"
                 "2. 在下方列表选中一个模板，点“截取选中”\n"
                 "3. 在弹出的 POS 画面上拖框选中对应区域，点“保存模板”\n"
-                "4. 截取的模板保存在用户主目录 OrderEntryBot\\templates，匹配时优先使用，无需重新打包"
+                "4. 截取的模板保存在用户主目录 OrderEntryBot\\templates，并记录采集时的 DPI 与窗口尺寸；"
+                "之后换电脑或改 Windows 缩放/窗口大小会自动按 DPI 等比缩放模板，无需重截"
             ),
             justify=tk.LEFT,
             fg="#5f6b7a",
@@ -460,7 +452,11 @@ class TemplateCaptureDialog(tk.Toplevel):
                 self.tree.item(name, values=(name, TEMPLATE_DESCRIPTIONS[name], "未配置"))
                 continue
             if (user_dir / filename).exists():
-                status = "✓ 已截取"
+                entry = (self._template_metadata.get("templates") or {}).get(filename)
+                if isinstance(entry, dict) and entry.get("reference_dpi"):
+                    status = f"✓ 已截取（DPI {int(round(float(entry['reference_dpi'])))}）"
+                else:
+                    status = "✓ 已截取"
             else:
                 resolved = resolve_template_file(self.config.pos.template_dir, filename)
                 status = "默认模板" if resolved.exists() else "缺失"
@@ -479,20 +475,70 @@ class TemplateCaptureDialog(tk.Toplevel):
         self._run_capture(name, filename)
 
     def _run_capture(self, name: str, filename: str) -> None:
-        # 截图只取 POS 窗口矩形（通常在外接屏），主程序不在该区域内，
-        # 无需隐藏主窗口，避免出现“软件消失”无法恢复的情况。
+        # 截图只取 POS 窗口矩形。同屏并排时本工具在 POS 右侧，本就不在取景范围；
+        # 这里仍在截图前把工具窗口临时隐藏一下，防止用户手动把窗口拖到 POS 上
+        # 或其它窗口遮挡导致模板里混入本程序自身的像素。
         self.update_idletasks()
+        image: Image.Image | None = None
+        error: Exception | None = None
         try:
+            self.withdraw()
+            self.update_idletasks()
+            time.sleep(0.15)
             image = _capture_pos_image(self.config)
         except Exception as exc:
-            messagebox.showerror("截取失败", str(exc), parent=self)
+            error = exc
+        finally:
+            try:
+                self.deiconify()
+            except Exception:
+                pass
+        if error is not None or image is None:
+            messagebox.showerror("截取失败", str(error), parent=self)
             return
+
+        # 记录采集时的 DPI：模板取自 POS 窗口截图 → 用当前 POS 窗口的 DPI
+        capture_dpi = 96
+        try:
+            pos_window = find_pos_window(self.config)
+            hwnd = int(getattr(pos_window, "_hWnd", 0) or 0)
+            if hwnd:
+                capture_dpi = int(get_window_dpi(hwnd))
+        except Exception:
+            pass
+        capture_size = image.size
 
         def on_saved(crop: Image.Image) -> None:
             target_dir = user_template_dir()
-            target_dir.mkdir(parents=True, exist_ok=True)
             target = target_dir / filename
-            crop.save(target)
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                crop.save(target)
+            except Exception as exc:
+                # 打包成 --windowed 程序后没有控制台，异常不能静默：
+                # 明确弹窗告诉用户写入失败的原因和目录。
+                messagebox.showerror(
+                    "保存模板失败",
+                    f"写入失败: {type(exc).__name__}: {exc}\n目录: {target_dir}\n\n"
+                    "如果程序当前放在受限制的文件夹里（例如某些沙箱工作区、只读目录），"
+                    "请把整个 OrderEntryBot 文件夹复制到普通目录（如桌面）后再运行。",
+                    parent=self,
+                )
+                return
+            try:
+                record_template_capture(
+                    target_dir,
+                    filename,
+                    reference_dpi=capture_dpi,
+                    window_width=capture_size[0],
+                    window_height=capture_size[1],
+                )
+                self._template_metadata = load_template_metadata(target_dir)
+            except Exception as exc:
+                try:
+                    self.app._append_log(f"写入模板元数据失败（模板仍已保存）: {exc}", "warning")
+                except Exception:
+                    pass
             self._refresh_status()
             self.after(60, lambda: messagebox.showinfo("已保存", f"{name} 已保存到\n{target}", parent=self))
 
@@ -503,10 +549,26 @@ class TemplateCaptureDialog(tk.Toplevel):
 
     def _open_dir(self) -> None:
         target_dir = user_template_dir()
-        target_dir.mkdir(parents=True, exist_ok=True)
         try:
-            import os
-
-            os.startfile(str(target_dir))  # type: ignore[attr-defined]
+            target_dir.mkdir(parents=True, exist_ok=True)
         except Exception as exc:
-            messagebox.showerror("无法打开", f"{target_dir}\n{exc}", parent=self)
+            messagebox.showerror(
+                "无法创建模板目录",
+                f"{target_dir}\n{type(exc).__name__}: {exc}\n\n"
+                "如果程序当前放在受限制的文件夹里（例如某些沙箱工作区、只读目录），"
+                "请把整个 OrderEntryBot 文件夹复制到普通目录（如桌面）后再运行。",
+                parent=self,
+            )
+            return
+        try:
+            os.startfile(str(target_dir))  # type: ignore[attr-defined]
+            return
+        except Exception as first_exc:
+            # 个别环境下 ShellExecute 打不开目录：退回直接用 explorer.exe 打开
+            try:
+                subprocess.Popen(["explorer.exe", str(target_dir)])
+                return
+            except Exception as second_exc:
+                messagebox.showerror(
+                    "无法打开", f"{target_dir}\n{first_exc}\n{second_exc}", parent=self
+                )

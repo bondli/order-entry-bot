@@ -31,6 +31,8 @@ MANIFEST
 #   before PyInstaller builds the exe, so as to inject date/other infos into it.
 *.manifest
 *.spec
+# 项目自带的 Windows 应用清单（build_windows.ps1 --manifest 需要它，需纳入版本库）
+!scripts/app.manifest
 
 # Installer logs
 pip-log.txt

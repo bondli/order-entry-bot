@@ -27,9 +27,13 @@ except Exception:  # pragma: no cover
 
 ScreenRegion = tuple[int, int, int, int]
 
-# 模板每个进程只加载一次：wait_template 每秒轮询多次，
+# 模板按进程缓存：wait_template 每秒轮询多次，
 # 每次从磁盘重新读取同一个 PNG 是浪费的。
-_template_cache: dict[str, object] = {}
+# 但用户随时可能用「模板截取」覆盖同名模板，所以缓存带 (mtime_ns, size)
+# 校验，文件变了就重新读。
+_template_cache: dict[str, tuple[int, int, object]] = {}
+# DPI 缩放后的模板缓存：(路径, mtime_ns, size, 目标宽, 目标高) -> BGR 图像
+_scaled_template_cache: dict[tuple[str, int, int, int, int], object] = {}
 
 
 def _load_template_bgr(template: Path):
@@ -40,12 +44,54 @@ def _load_template_bgr(template: Path):
     """
 
     key = str(template.resolve())
-    if key in _template_cache:
-        return _template_cache[key]
+    try:
+        stat = template.stat()
+        mtime_ns, size = stat.st_mtime_ns, stat.st_size
+    except OSError:
+        mtime_ns, size = 0, -1
+    cached = _template_cache.get(key)
+    if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+        return cached[2]
     data = np.fromfile(str(template), dtype=np.uint8)
     image = cv2.imdecode(data, cv2.IMREAD_COLOR)
-    _template_cache[key] = image
+    if image is not None:
+        _template_cache[key] = (mtime_ns, size, image)
     return image
+
+
+def _load_template_bgr_scaled(template: Path, scale: float | None):
+    """按 DPI 比例等比缩放模板后返回 BGR 图像。
+
+    ``scale`` 为 None 或约等于 1 时直接返回原模板。缩放后的模板按
+    (路径, 文件mtime, 文件大小, 宽, 高) 缓存，轮询时不会反复 resize。
+    """
+
+    template_bgr = _load_template_bgr(template)
+    if template_bgr is None or scale is None:
+        return template_bgr
+    try:
+        scale_f = float(scale)
+    except (TypeError, ValueError):
+        return template_bgr
+    if not (scale_f > 0) or abs(scale_f - 1.0) < 0.01:
+        return template_bgr
+
+    height, width = template_bgr.shape[:2]
+    target_width = max(4, int(round(width * scale_f)))
+    target_height = max(4, int(round(height * scale_f)))
+    try:
+        stat = template.stat()
+        mtime_ns, size = stat.st_mtime_ns, stat.st_size
+    except OSError:
+        mtime_ns, size = 0, -1
+    key = (str(template.resolve()), mtime_ns, size, target_width, target_height)
+    cached = _scaled_template_cache.get(key)
+    if cached is not None:
+        return cached
+    interpolation = cv2.INTER_AREA if scale_f < 1.0 else cv2.INTER_CUBIC
+    resized = cv2.resize(template_bgr, (target_width, target_height), interpolation=interpolation)
+    _scaled_template_cache[key] = resized
+    return resized
 
 
 @dataclass(frozen=True)
@@ -164,6 +210,7 @@ def find_template(
     template_path: str | Path,
     threshold: float,
     region: ScreenRegion | None = None,
+    template_scale: float | None = None,
 ) -> MatchResult:
     """在当前屏幕上查找一个模板，使用 OpenCV matchTemplate。
 
@@ -172,36 +219,160 @@ def find_template(
     """
 
     require_visual_dependencies()
+    try:
+        screen = screenshot_image(region=region)
+        origin = (region[0], region[1]) if region is not None else (0, 0)
+        return find_template_in_image(
+            name, template_path, threshold, screen, origin=origin, template_scale=template_scale
+        )
+    except Exception as exc:  # pragma: no cover - depends on GUI state
+        return MatchResult(name=name, found=False, message=str(exc))
+
+
+def _match_template_bgr(
+    name: str,
+    template_bgr,
+    screen_bgr,
+    threshold: float,
+    origin: tuple[int, int],
+    reported_size: tuple[int, int] | None = None,
+) -> MatchResult:
+    """在已经截好的 BGR 图像上匹配一个已载入的模板。
+
+    ``reported_size`` 用于「只匹配模板静态部分」的场景：找到的位置是静态部分
+    的左上角，但调用方需要知道原始模板对应的区域尺寸。
+    """
+
+    result = cv2.matchTemplate(screen_bgr, template_bgr, cv2.TM_CCOEFF_NORMED)
+    _, max_val, _, max_loc = cv2.minMaxLoc(result)
+    x = int(max_loc[0]) + int(origin[0])
+    y = int(max_loc[1]) + int(origin[1])
+    h, w = template_bgr.shape[:2]
+    if reported_size is not None:
+        w, h = reported_size
+    found = float(max_val) >= threshold
+    return MatchResult(
+        name=name,
+        found=found,
+        x=x if found else None,
+        y=y if found else None,
+        width=int(w) if found else None,
+        height=int(h) if found else None,
+        confidence=float(max_val),
+        message="" if found else f"最高匹配度 {float(max_val):.3f} 低于阈值 {threshold:.3f}",
+    )
+
+
+def find_template_in_image(
+    name: str,
+    template_path: str | Path,
+    threshold: float,
+    image,
+    origin: tuple[int, int] = (0, 0),
+    template_scale: float | None = None,
+) -> MatchResult:
+    """在已经截好的 PIL 图像（RGB）中查找模板。
+
+    用于「一次截图、匹配多个模板」：整窗截图只做一次，再在同一张图上跑各个
+    ``cv2.matchTemplate``，省去每个模板都重新截屏的开销。
+    ``origin`` 是图像左上角的全局屏幕坐标，返回坐标同样是全局坐标。
+    ``template_scale`` 是 DPI 比例：模板会先等比缩放到当前屏幕的像素尺寸再匹配
+    （例如模板采集时是 192 DPI、现在窗口是 144 DPI → scale=0.75）。
+    返回的 ``width/height`` 是缩放后的模板尺寸（即当前画面上的像素尺寸）。
+    """
+
     template = Path(template_path)
     if not template.exists():
         return MatchResult(name=name, found=False, message=f"模板不存在: {template}")
-
+    require_visual_dependencies()
     try:
-        screen = screenshot_image(region=region)
-        screen_rgb = np.array(screen)
-        template_bgr = _load_template_bgr(template)
+        screen_rgb = np.array(image)
+        template_bgr = _load_template_bgr_scaled(template, template_scale)
         if template_bgr is None:
             return MatchResult(name=name, found=False, message=f"模板无法读取: {template}")
         screen_bgr = cv2.cvtColor(screen_rgb, cv2.COLOR_RGB2BGR)
-        result = cv2.matchTemplate(screen_bgr, template_bgr, cv2.TM_CCOEFF_NORMED)
-        _, max_val, _, max_loc = cv2.minMaxLoc(result)
-        x, y = max_loc
-        if region is not None:
-            x += region[0]
-            y += region[1]
-        h, w = template_bgr.shape[:2]
-        found = max_val >= threshold
-        return MatchResult(
-            name=name,
-            found=found,
-            x=int(x) if found else None,
-            y=int(y) if found else None,
-            width=int(w) if found else None,
-            height=int(h) if found else None,
-            confidence=float(max_val),
-            message="" if found else f"最高匹配度 {max_val:.3f} 低于阈值 {threshold:.3f}",
+        return _match_template_bgr(name, template_bgr, screen_bgr, threshold, origin)
+    except Exception as exc:  # pragma: no cover - 取决于 GUI 环境
+        return MatchResult(name=name, found=False, message=str(exc))
+
+
+def find_template_with_static_fallback(
+    name: str,
+    template_path: str | Path,
+    threshold: float,
+    image,
+    origin: tuple[int, int] = (0, 0),
+    crop_fraction: float = 0.55,
+    template_scale: float | None = None,
+) -> MatchResult:
+    """匹配模板；整张模板失败时，再用其左侧静态部分匹配一次。
+
+    「单据日期」这类模板里常常把随日期变化的数字也截进去了（仓库自带模板就是
+    这样）。日期一换，整张模板的相关性会跌到阈值以下，但左侧的文字部分没变。
+    因此整模板没找到时，把模板从左往右截取 ``crop_fraction`` 宽度再匹配一次，
+    返回的位置仍是原模板左上角，宽高回报为裁后的静态部分尺寸（供日期字段的
+    相对坐标推算使用）。
+    """
+
+    full = find_template_in_image(
+        name, template_path, threshold, image, origin=origin, template_scale=template_scale
+    )
+    if full.found:
+        return full
+
+    template = Path(template_path)
+    if not template.exists():
+        return full
+    require_visual_dependencies()
+    try:
+        template_bgr = _load_template_bgr(template)
+        if template_bgr is None:
+            return full
+        fraction = min(1.0, max(0.2, float(crop_fraction)))
+        original_width = int(template_bgr.shape[1])
+        static_width = max(8, int(original_width * fraction))
+        if static_width >= original_width:
+            return full
+        static_bgr = np.ascontiguousarray(template_bgr[:, :static_width])
+        if template_scale is not None:
+            try:
+                scale_f = float(template_scale)
+            except (TypeError, ValueError):
+                scale_f = 1.0
+            if scale_f > 0 and abs(scale_f - 1.0) >= 0.01:
+                interpolation = cv2.INTER_AREA if scale_f < 1.0 else cv2.INTER_CUBIC
+                static_bgr = cv2.resize(
+                    static_bgr,
+                    (
+                        max(4, int(round(static_bgr.shape[1] * scale_f))),
+                        max(4, int(round(static_bgr.shape[0] * scale_f))),
+                    ),
+                    interpolation=interpolation,
+                )
+        screen_rgb = np.array(image)
+        screen_bgr = cv2.cvtColor(screen_rgb, cv2.COLOR_RGB2BGR)
+        fallback = _match_template_bgr(
+            name,
+            static_bgr,
+            screen_bgr,
+            threshold,
+            origin,
+            reported_size=(static_bgr.shape[1], static_bgr.shape[0]),
         )
-    except Exception as exc:  # pragma: no cover - depends on GUI state
+        if fallback.found:
+            return MatchResult(
+                name=name,
+                found=True,
+                x=fallback.x,
+                y=fallback.y,
+                width=fallback.width,
+                height=fallback.height,
+                confidence=fallback.confidence,
+                message=f"整模板未命中，按左侧 {fraction:.0%} 静态部分匹配成功（避开日期数字）",
+            )
+        # 两种方式都没命中时返回置信度更高的那个，方便日志里看原因
+        return fallback if fallback.confidence > full.confidence else full
+    except Exception as exc:  # pragma: no cover - 取决于 GUI 环境
         return MatchResult(name=name, found=False, message=str(exc))
 
 
@@ -213,13 +384,20 @@ def wait_template(
     timeout_seconds: float,
     base_region: ScreenRegion | None = None,
     poll_seconds: float = 0.2,
+    template_scale: float | None = None,
 ) -> MatchResult:
     deadline = time.monotonic() + timeout_seconds
     last = MatchResult(name=name, found=False, message="尚未开始匹配")
     while time.monotonic() < deadline:
         path = resolve_template_file(template_dir, template.path)
         region = combine_regions(base_region, template.region)
-        last = find_template(name, path, template.threshold or default_threshold, region)
+        last = find_template(
+            name,
+            path,
+            template.threshold or default_threshold,
+            region,
+            template_scale=template_scale,
+        )
         if last.found:
             return last
         time.sleep(poll_seconds)

@@ -88,21 +88,22 @@ python -m order_entry_bot.cli preview docs\orders.xlsx
 
 这一步只读取 Excel，不会操作 POS。
 
-## 4. 外接显示器与 POS 准备
+## 4. POS 窗口与同屏并排准备
 
-推荐摆放：
+默认摆放（同一块显示器）：
 
-- 笔记本主屏运行自动录单助手。
-- 外接显示器全屏运行 `伯俊智能POS`。
+- `伯俊智能POS` 完整显示在左侧，保持你需要的窗口大小（程序不会移动/缩放它）。
+- 自动录单助手启动后会自动贴靠到 POS 窗口右侧；右上角有「⇥ 贴靠 POS 右侧」可随时重新贴靠。
+- 右侧至少留出 `window_layout_min_width_px`（默认 1100）像素宽的空间；不够时程序会提示，不会覆盖 POS。旧的多显示器用法仍然支持（POS 在哪个显示器，本软件就贴到那个显示器的 POS 右侧；或把 `window_layout` 设为 `off` 关闭自动移动窗口）。
 
 准备步骤：
 
 1. 打开 `伯俊智能POS`。
 2. 登录。
 3. 进入收银页面。
-4. 将 POS 放在外接显示器上并全屏或最大化。
+4. 调整 POS 窗口到平时使用的大小并放在左侧。
 5. 不要让 POS 窗口跨两个屏幕。
-6. 固定 Windows 显示缩放比例。
+6. Windows 显示缩放可以不同（100%/125%/150%/200%…）：模板会按 DPI 自动缩放，无需重截（见第 5 节）；只要 POS 窗口足够大能完整显示控件即可。
 
 程序会定位 POS 窗口，并只在 POS 窗口区域内截图和模板匹配，因此支持外接屏在主屏左侧时出现的负坐标。
 
@@ -120,7 +121,7 @@ assets\templates\
 python scripts\extract_video_templates.py
 ```
 
-生成后查看 `assets\templates\template_preview.jpg` 和 `assets\templates\video_template_metadata.json`。视频模板会受录屏压缩、分辨率和缩放影响，正式录单前建议在目标 Windows 电脑、目标缩放比例、POS 外接屏全屏状态下复核或重新截取以下小图：
+生成后查看 `assets\templates\template_preview.jpg` 和 `assets\templates\video_template_metadata.json`。视频模板会受录屏压缩、分辨率和缩放影响（分辨率来自 2880×1800 录屏，基准 192 DPI ≈ 1440×900@200%），正式录单前建议在目标 Windows 电脑上复核；必要时用界面里的「模板截取」重新截取以下小图（截取会自动记录采集 DPI）：
 
 | 文件名 | 截图内容 |
 | --- | --- |
@@ -141,6 +142,14 @@ python scripts\extract_video_templates.py
 
 模板建议只截按钮或输入框关键区域，不要截整屏。
 
+### 5.1 DPI 自适应（换电脑 / 改缩放 / 改窗口大小）
+
+- 模板截取会把采集时的 DPI 与窗口尺寸写入模板目录的 `metadata.json`。运行时读取 POS 窗口当前 DPI，按「当前 DPI / 采集 DPI」等比缩放模板后匹配（例：200% 时截的模板用到 150% 的电脑 → ×0.75）。
+- 升级前采集的旧模板没有 metadata：首次在收银页会自动对常见缩放档位试探匹配，推算采集 DPI 写入 `legacy_reference_dpi`；成功后不用重截。
+- 两台电脑：各自保留 `C:\Users\<用户名>\OrderEntryBot\templates` 的模板即可（各自校准），或把整个文件夹（含 `metadata.json`）拷到另一台共用。
+- 只要 POS 窗口没有被缩到把右侧按钮裁掉，改窗口大小不影响模板像素尺寸（界面是按 Windows DPI 等比渲染，而不是按窗口缩放）。
+- 配置覆盖：`pos.template_reference_dpi`（全局）、`pos.templates.<name>.reference_dpi`（单个模板）；开关 `pos.template_scaling_enabled`、`pos.template_scale_discovery`。
+
 ## 6. 启动桌面工具
 
 运行：
@@ -154,8 +163,9 @@ python run_app.py
 1. 确认顶部状态显示 `客户端已连接`。
 2. 选择订单 Excel。
 3. 点击 `预览订单`，核对订单和商品明细。
-4. 点击 `开始录单`。
-5. 观察下方进度和运行日志。
+4. 确认本软件已经贴靠在 POS 右侧、没有遮住 POS（如 POS 移动过，点「⇥ 贴靠 POS 右侧」）。
+5. 点击 `开始录单`（开始前会自动再贴靠一次；空间不足会提示而不会启动）。
+6. 观察下方进度和运行日志。
 
 注意：点击开始后会真实操作 POS，请勿移动鼠标或操作键盘干扰流程。
 
@@ -198,10 +208,11 @@ dist\OrderEntryBot\OrderEntryBot.exe
 - 伯俊智能POS 已安装。
 - 伯俊智能POS 可以正常登录。
 - POS 已进入收银页面。
-- POS 在外接显示器上全屏或最大化。
+- POS 窗口足够大能完整显示全部控件（不是必须和截模板时一样大），且没有被其它窗口遮挡。
+- 本软件自动贴靠在 POS 右侧，没有覆盖 POS。
 - POS 未跨屏显示。
-- Windows 缩放比例固定。
-- 视觉模板已按当前 POS 画面截取并放入 `assets\templates\`。
+- Windows 缩放比例可以不同（模板按 DPI 自动缩放）。
+- 用户模板在 `C:\Users\<用户名>\OrderEntryBot\templates`（含 `metadata.json`），或仓库自带模板已按 DPI 自适应。
 - 测试订单 Excel 可以被程序读取。
 - 日期下拉能 OCR 识别出日期列表，目标日期存在时正确点击，超出可选范围时选择最早可用日期，选后回读校验通过。
 - 条码能正确录入，录入失败能及时终止并截图。
@@ -217,6 +228,12 @@ dist\OrderEntryBot\OrderEntryBot.exe
 - 失败时能生成日志、结果表和截图。
 
 ## 10. 常见问题
+
+### 提示无法贴靠 POS 右侧
+
+- 确认 POS 没有最小化，标题含 `伯俊` / `BPOS`。
+- 把 POS 窗口调窄或移到显示器左侧，给右边留出至少 `window_layout_min_width_px`（默认 1100）像素。
+- 再点「⇥ 贴靠 POS 右侧」；不想自动贴靠就在 `config/local.json` 里加 `"window_layout": "off"`。
 
 ### 无法激活虚拟环境
 
@@ -246,15 +263,16 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 确认：
 
 - 模板文件在 `assets\templates\`。
-- 模板来自当前机器、当前缩放比例、当前 POS 窗口大小。
+- POS 窗口没有小到把控件裁掉；日志里没有「旧模板采集 DPI 自动校准失败」。
+- 如 POS 自身有非 DPI 的缩放，配置 `pos.template_reference_dpi` 或单模板 `reference_dpi`。
 - POS 页面没有被其他窗口遮挡。
 - 必要时调低配置中的模板阈值。
 
-### 外接显示器点击不准
+### 点击位置不准
 
 确认：
 
-- POS 完整位于外接显示器。
-- POS 全屏或最大化。
-- 显示器排列和缩放比例没有变化。
+- POS 完整位于它所在的显示器，没有跨屏。
+- 模板按 DPI 自动缩放；若 POS 自身有应用内缩放，检查 `reference_dpi` 配置。
+- 显示器排列没有变化（会影响相对坐标兜底）。
 - 坐标 fallback 是基于 POS 窗口区域配置的，不是基于笔记本主屏。

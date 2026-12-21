@@ -5,6 +5,7 @@ import queue
 import re
 import threading
 import time
+import traceback
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -16,6 +17,12 @@ from .excel_reader import OrderExcelError, load_orders
 from .logger import setup_logging
 from .models import Order, OrderResult, OrderStatus
 from .template_capture import TemplateCaptureDialog
+from .window_layout import (
+    compute_right_side_layout,
+    find_pos_window,
+    get_monitor_work_area,
+    get_window_rect,
+)
 from .workflow import OrderEntryWorkflow
 
 
@@ -35,9 +42,18 @@ class OrderEntryApp(tk.Tk):
 
     def __init__(self) -> None:
         super().__init__()
+        # 启动时就加载配置：窗口布局（贴靠 POS 右侧）在后台线程启动前就要用到。
+        try:
+            self.app_config = _load_app_config()
+        except Exception:
+            # 配置损坏不应导致界面起不来：回退默认配置，后台线程启动时会再报具体错误。
+            self.app_config = AppConfig()
         self.title("自动录单助手")
         self.geometry("1440x900")
-        self.minsize(1100, 720)
+        self.minsize(
+            max(640, int(self.app_config.window_layout_min_width_px)),
+            max(480, int(self.app_config.window_layout_min_height_px)),
+        )
 
         self.queue: queue.Queue[tuple[str, object]] = queue.Queue()
         self.workflow: OrderEntryWorkflow | None = None
@@ -64,6 +80,8 @@ class OrderEntryApp(tk.Tk):
         self._build_ui()
         self._set_action_state("idle")
         self.after(100, self._poll_queue)
+        # 启动后自动把本窗口贴靠到 POS 窗口右侧（同一显示器，POS 完整可见）
+        self.after(250, self._arrange_beside_pos)
         self.after(300, self._check_pos_on_startup)
 
     def _configure_style(self) -> None:
@@ -93,13 +111,13 @@ class OrderEntryApp(tk.Tk):
         self._build_header(root)
 
         content = ttk.Frame(root, style="Root.TFrame", padding=(24, 24, 24, 0))
-        content.pack(fill=tk.BOTH, expand=True)
+        # 上面信息区（文件、按钮、进度）只占它需要的高度，不参与纵向拉伸；
+        # 把剩余的高度全部留给下面的运行日志。
+        content.pack(fill=tk.X, expand=False)
         self._build_excel_card(content)
         self._build_action_card(content)
         self._build_progress_card(content)
 
-        spacer = ttk.Frame(content, style="Root.TFrame")
-        spacer.pack(fill=tk.BOTH, expand=True)
         self._build_log_panel(root)
 
     def _build_header(self, parent: ttk.Frame) -> None:
@@ -122,6 +140,7 @@ class OrderEntryApp(tk.Tk):
         status.pack(side=tk.RIGHT)
         self.pos_badge = ttk.Label(status, textvariable=self.pos_status_var, style="Connected.TLabel")
         self.pos_badge.pack(side=tk.RIGHT)
+        ttk.Button(status, text="⇥ 贴靠 POS 右侧", style="Plain.TButton", command=self._dock_beside_pos_clicked).pack(side=tk.RIGHT, padx=(0, 12))
         ttk.Button(status, text="✂ 模板截取", style="Plain.TButton", command=self._open_template_capture).pack(side=tk.RIGHT, padx=(0, 12))
 
     def _build_excel_card(self, parent: ttk.Frame) -> None:
@@ -193,11 +212,13 @@ class OrderEntryApp(tk.Tk):
 
     def _build_log_panel(self, parent: ttk.Frame) -> None:
         panel = ttk.Frame(parent, style="Header.TFrame")
-        panel.pack(fill=tk.BOTH, expand=False)
+        # 运行日志是最需要给用户看的部分：固定上面信息区后，日志面板占满剩余空间。
+        panel.pack(fill=tk.BOTH, expand=True)
         title = ttk.Frame(panel, style="Header.TFrame", padding=(24, 14, 24, 8))
         title.pack(fill=tk.X)
         ttk.Label(title, text=">_  运行日志", style="CardTitle.TLabel").pack(anchor=tk.W)
 
+        # height 只是最小请求高度；配合 expand=True，窗口变大时日志框会跟着长高。
         self.log = tk.Text(panel, height=11, wrap=tk.WORD, bg="#ffffff", fg="#1f2937", relief=tk.FLAT, padx=18, pady=10, font=("Consolas", 10))
         self.log.pack(fill=tk.BOTH, expand=True)
         self.log.tag_configure("info", foreground="#2563eb")
@@ -258,10 +279,144 @@ class OrderEntryApp(tk.Tk):
         except Exception as exc:
             messagebox.showerror("打开失败", str(exc))
 
+    # ------------------------------------------------------------------
+    # 同屏并排布局：POS 在左完整显示，本软件贴在它右侧的剩余空间
+    # ------------------------------------------------------------------
+
+    def _layout_enabled(self) -> bool:
+        return str(self.app_config.window_layout or "").strip().lower() not in (
+            "",
+            "off",
+            "none",
+            "disabled",
+        )
+
+    def _dock_beside_pos_clicked(self) -> None:
+        self._arrange_beside_pos(show_error=True)
+
+    def _arrange_beside_pos(self, show_error: bool = False) -> bool:
+        """把本窗口移动到 POS 窗口右侧（不改变 POS 窗口的位置和大小）。
+
+        约束：两者在同一块显示器上；本窗口不与 POS 窗口重叠（POS 完整可见）；
+        本窗口完全落在该显示器的工作区（不压任务栏）。右侧空间不够时不会
+        强行覆盖 POS，而是提示先调整 POS 窗口后重试。
+        """
+
+        if not self._layout_enabled():
+            return False
+        config = self.app_config
+        try:
+            pos = find_pos_window(config.pos)
+        except Exception as exc:
+            message = f"查找 POS 窗口失败: {exc}"
+            self._append_log(f"未贴靠 POS：{message}", "warning")
+            if show_error:
+                messagebox.showwarning("无法贴靠 POS 右侧", message, parent=self)
+            return False
+        if pos is None:
+            message = "未检测到可见且未最小化的伯俊智能POS窗口"
+            self._append_log(f"未贴靠 POS：{message}", "warning")
+            if show_error:
+                messagebox.showwarning(
+                    "无法贴靠 POS 右侧",
+                    f"{message}。请先打开 POS 并保持它停靠在收银页面，再点「贴靠 POS 右侧」。",
+                    parent=self,
+                )
+            return False
+
+        work_area = get_monitor_work_area(pos.hwnd)
+        if work_area is None:
+            message = "无法读取 POS 所在显示器的工作区"
+            self._append_log(f"未贴靠 POS：{message}", "warning")
+            if show_error:
+                messagebox.showwarning("无法贴靠 POS 右侧", message, parent=self)
+            return False
+        layout = compute_right_side_layout(
+            work_area,
+            pos.rect,
+            gap=config.window_layout_gap_px,
+            margin=config.window_layout_margin_px,
+            min_width=config.window_layout_min_width_px,
+            min_height=config.window_layout_min_height_px,
+        )
+        if not layout.ok:
+            message = (
+                f"{layout.message}。请先把 POS 窗口调窄或向左移动，"
+                "为「自动录单助手」让出空间后再点「贴靠 POS 右侧」。"
+            )
+            self._append_log(f"未贴靠 POS：{message}", "warning")
+            if show_error:
+                messagebox.showwarning("无法贴靠 POS 右侧", message, parent=self)
+            return False
+
+        # Tk 的 geometry 宽高是客户区尺寸；Windows 实际窗口还会加上标题栏和
+        # 边框（在本机 150% 缩放下约多 22px 宽、56px 高）。先按计算值设置一次，
+        # 量出实际外框后把多出来的部分从宽高里扣掉，保证外框也不超出工作区、
+        # 不压到 POS。
+        target_width = layout.width
+        target_height = layout.height
+        actual = None
+        try:
+            if self.state() == "zoomed":
+                self.state("normal")
+            for _ in range(3):
+                self.geometry(f"{target_width}x{target_height}+{layout.x}+{layout.y}")
+                self.update_idletasks()
+                frame = self.wm_frame()
+                actual = get_window_rect(int(str(frame), 16)) if frame else None
+                if actual is None:
+                    break
+                overflow_right = max(0, actual.right - (work_area.right - config.window_layout_margin_px))
+                overflow_bottom = max(0, actual.bottom - (work_area.bottom - config.window_layout_margin_px))
+                if overflow_right == 0 and overflow_bottom == 0:
+                    break
+                new_width = max(config.window_layout_min_width_px, target_width - overflow_right)
+                new_height = max(config.window_layout_min_height_px, target_height - overflow_bottom)
+                if new_width == target_width and new_height == target_height:
+                    break
+                target_width, target_height = new_width, new_height
+        except tk.TclError as exc:
+            self._append_log(f"贴靠 POS 右侧失败: {exc}", "error")
+            if show_error:
+                messagebox.showwarning("无法贴靠 POS 右侧", str(exc), parent=self)
+            return False
+
+        actual_text = ""
+        if actual is not None:
+            actual_text = f"，实际外框=({actual.left},{actual.top},{actual.width}x{actual.height})"
+            if actual.intersects(pos.rect):
+                self._append_log(
+                    f"警告：贴靠后本窗口 {actual.as_tuple()} 与 POS 窗口 {pos.rect.as_tuple()} 有重叠，请手动调整",
+                    "warning",
+                )
+            elif not work_area.contains(actual):
+                self._append_log(
+                    f"警告：贴靠后本窗口 {actual.as_tuple()} 超出显示器工作区 {work_area.as_tuple()}，请手动调整",
+                    "warning",
+                )
+        self._append_log(
+            f"已把自动录单助手贴靠在 POS 右侧：POS=({pos.rect.left},{pos.rect.top},{pos.rect.width}x{pos.rect.height})"
+            f"，目标=({layout.x},{layout.y},{target_width}x{target_height}){actual_text}",
+            "success",
+        )
+        if not layout.pos_fully_visible:
+            self._append_log(
+                "提示：POS 窗口当前未完全落在显示器工作区内，请确认 POS 是否被任务栏/屏幕边缘遮挡",
+                "warning",
+            )
+        return True
+
     def _show_preview_dialog(self, orders: list[Order]) -> None:
         dialog = tk.Toplevel(self)
         dialog.title("预览订单")
-        dialog.geometry("1120x640")
+        # 预览弹窗限制在本软件窗口的范围内，避免同屏并排时弹窗盖住 POS。
+        available_width = max(520, self.winfo_width() - 40)
+        available_height = max(420, self.winfo_height() - 60)
+        dialog_width = min(1120, available_width)
+        dialog_height = min(640, available_height)
+        dialog_x = self.winfo_rootx() + max(0, (self.winfo_width() - dialog_width) // 2)
+        dialog_y = self.winfo_rooty() + max(0, (self.winfo_height() - dialog_height) // 2)
+        dialog.geometry(f"{dialog_width}x{dialog_height}+{dialog_x}+{dialog_y}")
         dialog.transient(self)
         dialog.grab_set()
 
@@ -310,6 +465,19 @@ class OrderEntryApp(tk.Tk):
             return
         if not self.orders:
             messagebox.showwarning("没有订单", "请先选择并解析订单 Excel")
+            return
+        # 开始真实操作前把本窗口贴靠到 POS 右侧（同一显示器、POS 完整可见）。
+        # 贴靠失败就不开始：窗口若盖住 POS，视觉识别/点击都会受影响。
+        if self._layout_enabled() and not self._arrange_beside_pos(show_error=False):
+            messagebox.showwarning(
+                "请先调整 POS 窗口",
+                "未能把「自动录单助手」放到伯俊智能POS窗口的右侧（未找到 POS，或右侧可用空间不足）。\n"
+                "请把 POS 窗口调窄/移到显示器左侧，留出至少 "
+                f"{self.app_config.window_layout_min_width_px}px 宽的空间后，"
+                "点「贴靠 POS 右侧」或重新开始录单。\n"
+                "（如不需要自动贴靠，可在 config/local.json 中把 window_layout 设为 off。）",
+                parent=self,
+            )
             return
         self.success_count = 0
         self.failed_count = 0
@@ -464,6 +632,31 @@ class OrderEntryApp(tk.Tk):
         self.log.see(tk.END)
         if text:
             self.current_status_var.set(_short_status(text))
+
+    def report_callback_exception(self, exc, val, tb) -> None:
+        """Tk 按钮回调里的异常不再静默，而是弹窗 + 写入 logs/ui-errors.log。
+
+        PyInstaller 的 --windowed 程序没有控制台，Tk 默认把回调异常打到
+        stderr（此时可能是 None）——用户看到的现象就是「点按钮没反应」。
+        """
+
+        detail = "".join(traceback.format_exception(exc, val, tb))
+        message = f"{type(val).__name__}: {val}"
+        try:
+            self._append_log(f"界面操作出错: {message}", "error")
+        except Exception:
+            pass
+        try:
+            log_dir = Path("logs")
+            log_dir.mkdir(parents=True, exist_ok=True)
+            with open(log_dir / "ui-errors.log", "a", encoding="utf-8") as fp:
+                fp.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {message}\n{detail}\n")
+        except Exception:
+            pass
+        try:
+            messagebox.showerror("操作失败", f"{message}\n\n{detail[-1500:]}")
+        except Exception:
+            pass
 
 
 def _format_size(size: int) -> str:

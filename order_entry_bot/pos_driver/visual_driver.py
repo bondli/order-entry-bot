@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import subprocess
 import time
@@ -21,7 +22,27 @@ from order_entry_bot.ocr import (
     parse_quantity_text,
     parse_total_quantity,
 )
-from order_entry_bot.vision import MatchResult, ScreenRegion, click_match, click_scaled_point, require_visual_dependencies, scaled_point_in_region, wait_template
+from order_entry_bot.vision import (
+    MatchResult,
+    ScreenRegion,
+    click_match,
+    click_scaled_point,
+    find_template_in_image,
+    find_template_with_static_fallback,
+    require_visual_dependencies,
+    resolve_template_file,
+    scaled_point_in_region,
+    screenshot_image,
+    user_template_dir,
+    wait_template,
+)
+from order_entry_bot.template_metadata import (
+    COMMON_REFERENCE_DPIS,
+    get_template_reference_dpi,
+    load_template_metadata,
+    set_legacy_reference_dpi,
+)
+from order_entry_bot.window_layout import find_windows_by_title_keywords, get_window_dpi, matches_pos_title
 
 from .base import ItemLookupError, POSDriver, POSDriverError, POSNodeSnapshot
 
@@ -36,9 +57,9 @@ except Exception:  # pragma: no cover
 class VisualPOSDriver(POSDriver):
     """使用 pyautogui 键盘/鼠标操作和 OpenCV 模板来操作伯俊 POS。
 
-    该驱动针对常见的双显示器设置设计：本辅助界面留在笔记本屏幕上，
-    伯俊 POS 在外接显示器上最大化。所有截图、模板匹配和兜底坐标
-    都限定在 POS 窗口矩形范围内，因此外部显示器的负坐标是安全的。
+    截图、模板匹配和兜底坐标都限定在 POS 窗口矩形范围内，因此既支持
+    「本软件在主屏、POS 在扩展屏」，也支持「两者在同一显示器上，POS 在左、
+    本软件贴靠在右」的并排布局（见 window_layout.py）。
     """
 
     def __init__(
@@ -54,8 +75,24 @@ class VisualPOSDriver(POSDriver):
         self.logger = logger or logging.getLogger(__name__)
         self.window: Any = None
         self._last_radio_cy: int | None = None
+        # 用户模板采集元数据（metadata.json）；None = 还没加载
+        self._template_metadata: dict | None = None
+        self._legacy_discovery_attempted = False
         # 由 workflow 注入的停止检查回调，返回 True 表示用户已请求停止
         self.should_stop: Callable[[], bool] | None = None
+        # 由 workflow 注入的 GUI「运行日志」回调：关键收银步骤除了写日志文件，
+        # 也通过它推送到界面日志框（driver 的普通 logger.info 只写文件，不显示在 UI）。
+        self.progress_callback: Callable[[str], None] | None = None
+
+    def _notify_progress(self, message: str) -> None:
+        """关键步骤：写日志文件 + 推送到 GUI 运行日志（若已注入 progress_callback）。"""
+        self.logger.info(message)
+        callback = self.progress_callback
+        if callback is not None:
+            try:
+                callback(message)
+            except Exception:
+                self.logger.debug("progress_callback 调用失败", exc_info=True)
 
     def connect(self) -> None:
         self._ensure_dependencies()
@@ -63,6 +100,7 @@ class VisualPOSDriver(POSDriver):
             subprocess.Popen([self.executable_path], shell=False)
         self.window = self._wait_for_pos_window(self.config.startup_timeout_seconds)
         self._activate_window()
+        self._template_metadata = load_template_metadata(user_template_dir())
         region = self._window_region()
         self.logger.info(
             "已连接伯俊智能POS窗口: title=%s, left=%s, top=%s, width=%s, height=%s",
@@ -72,23 +110,59 @@ class VisualPOSDriver(POSDriver):
             region[2],
             region[3],
         )
+        current_dpi = self._window_dpi()
+        if self.config.template_scaling_enabled and current_dpi is not None:
+            legacy = self._template_metadata.get("legacy_reference_dpi")
+            self.logger.info(
+                "模板 DPI 自适应已启用: 当前窗口 DPI=%s（Windows 缩放 %s%%）; 仓库模板基准 DPI=%s; "
+                "旧模板校准 DPI=%s; 已记录采集 DPI 的模板=%s 个",
+                current_dpi,
+                int(round(current_dpi / 96 * 100)),
+                self.config.template_reference_dpi,
+                legacy,
+                len(self._template_metadata.get("templates") or {}),
+            )
 
     def prepare_cashier(self) -> None:
         self._activate_window()
+        # 升级前采集的旧模板没有 metadata：先（仅一次）按当前 DPI 做采集 DPI 自动校准
+        self._ensure_legacy_template_scaling()
+        timeout = max(0.0, float(self.config.cashier_ready_timeout_seconds))
+        deadline = time.monotonic() + timeout
         snapshots = self.inspect_cashier_nodes()
         missing = [snapshot.name for snapshot in snapshots if not snapshot.found]
+        if missing and timeout > 0:
+            self.logger.info(
+                "收银页面暂未就绪（未识别: %s），最多等待 %.1fs（上一单的界面可能还在切换）",
+                ", ".join(missing), timeout,
+            )
+        while missing and time.monotonic() < deadline:
+            time.sleep(max(0.05, min(float(self.config.cashier_ready_poll_seconds), 0.5)))
+            snapshots = self.inspect_cashier_nodes()
+            missing = [snapshot.name for snapshot in snapshots if not snapshot.found]
         if missing and self.config.strict_cashier_check:
             details = "; ".join(snapshot.format_for_log() for snapshot in snapshots)
             raise POSDriverError(
                 "伯俊智能POS未停留在收银页面，或缺少视觉模板。"
-                f"未识别节点: {', '.join(missing)}。识别详情: {details}"
+                f"等待 {timeout:.1f}s 后仍未识别节点: {', '.join(missing)}。识别详情: {details}。"
+                "若刚换过电脑/改过 Windows 缩放：程序已按 DPI 自动缩放模板；"
+                "仍缺失时请确认 POS 窗口足够大（窗口过小会把右侧按钮裁掉），或检查对应模板是否清晰"
             )
         self.logger.info("收银页面校验通过: %s", "; ".join(snapshot.format_for_log() for snapshot in snapshots))
 
     def inspect_cashier_nodes(self) -> list[POSNodeSnapshot]:
+        """检查收银页必备节点（一次窗口截图，同时匹配所有模板）。
+
+        原实现逐个节点调用 wait_template：4 个节点各自截屏、各自等待最多 0.8s，
+        既慢又不一致（截的是不同时刻的画面）。现在一次截取 POS 窗口后在同一张
+        图上匹配全部模板，既快又能保证是同一帧。
+        """
+
+        names = list(self.config.cashier_required_nodes)
+        matches = self._match_window_templates(names)
         snapshots: list[POSNodeSnapshot] = []
-        for name in self.config.cashier_required_nodes:
-            match = self._try_find_template(name, timeout=0.8)
+        for name in names:
+            match = matches.get(name) or MatchResult(name=name, found=False, message="未匹配")
             snapshots.append(
                 POSNodeSnapshot(
                     name=name,
@@ -100,6 +174,233 @@ class VisualPOSDriver(POSDriver):
                 )
             )
         return snapshots
+
+    def _match_window_templates(self, names: list[str]) -> dict[str, MatchResult]:
+        """截一次 POS 窗口，对多个模板各做一次匹配（不轮询、不 sleep）。"""
+
+        results: dict[str, MatchResult] = {}
+        try:
+            window_region = self._window_region()
+            window_image = screenshot_image(region=window_region)
+        except Exception as exc:
+            message = f"截取 POS 窗口失败: {exc}"
+            return {name: MatchResult(name=name, found=False, message=message) for name in names}
+
+        for name in names:
+            template = self.config.templates.get(name)
+            if template is None or not template.path:
+                results[name] = MatchResult(name=name, found=False, message="未配置模板")
+                continue
+            path = resolve_template_file(self.config.template_dir, template.path)
+            threshold = template.threshold or self.config.template_threshold
+            image = window_image
+            origin = (window_region[0], window_region[1])
+            if template.region is not None:
+                rel_left, rel_top, rel_width, rel_height = template.region
+                image = window_image.crop(
+                    (rel_left, rel_top, rel_left + rel_width, rel_top + rel_height)
+                )
+                origin = (window_region[0] + rel_left, window_region[1] + rel_top)
+            if name == "date_label":
+                # 日期标签模板可能包含会变化的日期数字：整模板失败时再匹配
+                # 左侧静态文字部分，避免「录完第一单（换了日期）之后」识别失败。
+                results[name] = find_template_with_static_fallback(
+                    name,
+                    path,
+                    threshold,
+                    image,
+                    origin=origin,
+                    crop_fraction=self.config.date_label_static_crop_fraction,
+                    template_scale=self._template_scale_factor(name),
+                )
+            else:
+                results[name] = find_template_in_image(
+                    name,
+                    path,
+                    threshold,
+                    image,
+                    origin=origin,
+                    template_scale=self._template_scale_factor(name),
+                )
+        return results
+
+    # ------------------------------------------------------------------
+    # DPI 自适应模板缩放
+    # ------------------------------------------------------------------
+
+    def _get_template_metadata(self) -> dict:
+        if self._template_metadata is None:
+            self._template_metadata = load_template_metadata(user_template_dir())
+        return self._template_metadata
+
+    def _window_dpi(self) -> int | None:
+        """当前 POS 窗口的 DPI；拿不到（没有窗口句柄）时返回 None（不缩放）。"""
+
+        hwnd = int(getattr(self.window, "_hWnd", 0) or 0)
+        if not hwnd:
+            return None
+        try:
+            dpi = int(get_window_dpi(hwnd))
+        except Exception as exc:
+            self.logger.debug("读取窗口 DPI 失败: %s", exc)
+            return None
+        return dpi if dpi > 0 else None
+
+    def _template_reference_dpi(self, name: str) -> float | None:
+        """该模板采集时的 DPI（决定缩放比例）。未知返回 None。"""
+
+        template = self.config.templates.get(name)
+        if template is None or not template.path:
+            return None
+        if template.reference_dpi:
+            try:
+                value = float(template.reference_dpi)
+            except (TypeError, ValueError):
+                value = 0.0
+            if value > 0:
+                return value
+        filename = template.path
+        # 用户目录里有同名模板 → 使用 metadata.json（含旧模板自动校准结果）
+        if (user_template_dir() / filename).exists():
+            return get_template_reference_dpi(self._get_template_metadata(), filename)
+        # 仓库自带模板（参考视频 2880×1800 ≈ 1440×900@200% → 192 DPI）
+        try:
+            reference = float(self.config.template_reference_dpi or 0)
+        except (TypeError, ValueError):
+            reference = 0.0
+        return reference if reference > 0 else None
+
+    def _template_scale_factor(self, name: str) -> float | None:
+        """返回该模板在当前窗口上的 DPI 缩放比例；None 表示不缩放。"""
+
+        if not self.config.template_scaling_enabled:
+            return None
+        dpi = self._window_dpi()
+        if dpi is None:
+            return None
+        reference = self._template_reference_dpi(name)
+        if not reference:
+            return None
+        scale = float(dpi) / float(reference)
+        if abs(scale - 1.0) < 0.015:
+            return None
+        if scale < self.config.template_scale_min or scale > self.config.template_scale_max:
+            self.logger.warning(
+                "模板 %s 的 DPI 缩放比例 %.3f 超出允许范围 [%s, %s]，跳过缩放（按原尺寸匹配）",
+                name, scale, self.config.template_scale_min, self.config.template_scale_max,
+            )
+            return None
+        return scale
+
+    def _legacy_user_template_filenames(self) -> list[str]:
+        """用户目录里存在、但 metadata.json 还没有记录采集 DPI 的模板文件名。"""
+
+        metadata = self._get_template_metadata()
+        entries = metadata.get("templates") or {}
+        try:
+            files = sorted(
+                item.name for item in user_template_dir().iterdir() if item.suffix.lower() == ".png"
+            )
+        except Exception:
+            return []
+        return [filename for filename in files if filename not in entries]
+
+    def _ensure_legacy_template_scaling(self) -> None:
+        """升级前采集的旧模板：自动推算采集 DPI 并写入 metadata.json。
+
+        旧模板没有记录采集时的 DPI。这里在收银页上拿可见的必备节点做「证人」：
+        对常见 Windows 缩放档位（96/120/144/...）逐个缩放模板匹配，取匹配度最高
+        且达到阈值的那个档位作为这套旧模板的采集 DPI（写入 legacy_reference_dpi）。
+        每个驱动实例只尝试一次；结果写盘后以后直接读取，不再试探。
+        """
+
+        if self._legacy_discovery_attempted:
+            return
+        if not self.config.template_scaling_enabled or not self.config.template_scale_discovery:
+            return
+        try:
+            metadata = self._get_template_metadata()
+            if metadata.get("legacy_reference_dpi"):
+                return
+            legacy_files = self._legacy_user_template_filenames()
+        except Exception:
+            return
+        if not legacy_files:
+            return
+        self._legacy_discovery_attempted = True
+
+        dpi = self._window_dpi()
+        if dpi is None:
+            return
+
+        # 证人优先选「收银页必备节点」里的旧模板（收银页上必然可见）
+        names: list[str] = []
+        for name in list(self.config.cashier_required_nodes) + list(self.config.templates):
+            template = self.config.templates.get(name)
+            if template is not None and template.path in legacy_files and name not in names:
+                names.append(name)
+        if not names:
+            return
+        try:
+            region = self._window_region()
+            image = screenshot_image(region=region)
+        except Exception as exc:
+            self.logger.debug("旧模板 DPI 校准截图失败: %s", exc)
+            return
+
+        try:
+            reference_values = {int(value) for value in COMMON_REFERENCE_DPIS}
+            reference_values.add(int(round(float(self.config.template_reference_dpi))))
+            reference_values.add(int(dpi))
+        except Exception:
+            reference_values = {96, 120, 144, 168, 192, 216, 240, 288, 336}
+        references = [
+            ref for ref in sorted(reference_values)
+            if ref > 0
+            and self.config.template_scale_min <= dpi / ref <= self.config.template_scale_max
+        ]
+        best: tuple[float, int, str, float] | None = None
+        for name in names:
+            template = self.config.templates.get(name)
+            if template is None:
+                continue
+            path = resolve_template_file(self.config.template_dir, template.path)
+            threshold = template.threshold or self.config.template_threshold
+            for ref in references:
+                match = find_template_in_image(
+                    name,
+                    path,
+                    0.0,
+                    image,
+                    origin=(region[0], region[1]),
+                    template_scale=dpi / ref,
+                )
+                if best is None or match.confidence > best[0]:
+                    best = (match.confidence, ref, name, threshold)
+        if best is None:
+            return
+        score, reference, witness, threshold = best
+        if score < threshold:
+            self.logger.warning(
+                "旧模板采集 DPI 自动校准失败：最佳候选 DPI≈%s 的匹配度仅 %.3f（阈值 %.2f，模板 %s）。"
+                "请确认 POS 停在收银页面且模板清晰；仍不行时可重新截取一次模板",
+                reference, score, threshold, witness,
+            )
+            return
+        self.logger.info(
+            "旧模板采集 DPI 自动校准成功: 当前窗口 DPI=%s，模板 %s 在采集 DPI≈%s 时匹配度 %.3f（阈值 %.2f）",
+            dpi, witness, reference, score, threshold,
+        )
+        try:
+            self._template_metadata = set_legacy_reference_dpi(
+                user_template_dir(), metadata, float(reference)
+            )
+            self.logger.info(
+                "已把旧模板采集 DPI≈%s 写入模板元数据；之后换电脑/改缩放/改窗口大小都不需要重截模板",
+                reference,
+            )
+        except Exception as exc:
+            self.logger.warning("写入模板元数据失败（不影响本次匹配）: %s", exc)
 
     def select_order_date(self, order: Order) -> None:
         self._activate_window()
@@ -154,6 +455,34 @@ class VisualPOSDriver(POSDriver):
             return
 
         chosen, clamped = choose_dropdown_candidate(candidates, target)
+        if clamped:
+            # 日期下拉是向下展开的，一次只显示约 8 行，并且默认滚动到当前
+            # 日期（最新）。较早的目标日期（如 2026-12-14）在列表的折叠区
+            # 上方，需要先按 Home 把列表滚回最早可见项再读一次。
+            self.logger.info(
+                "目标日期 %s 不在当前可见的日期候选 %s 中，尝试滚动日期下拉列表再查找",
+                target.isoformat(),
+                ", ".join(item[0].isoformat() for item in candidates),
+            )
+            self._press("home")
+            self._sleep()
+            scrolled = self._read_dropdown_candidates(field_box)
+            if scrolled:
+                candidates = scrolled
+                chosen, clamped = choose_dropdown_candidate(candidates, target)
+            if clamped:
+                # 滚动到底（Home）后仍然没有目标日期，才说明确实超出 POS 可选
+                # 范围。按产品既有规则：此时选「最早可选日期」继续。
+                # 例：目标 2026-12-13，但 POS 最早只能选 2026-12-14 → 选 14。
+                # （之前的 12-14→12-15 事故是 OCR 区域截断导致漏读，不是
+                # 目标日期真的超出范围；那个问题已用扩大区域+滚动修复。）
+                self.logger.warning(
+                    "目标日期 %s 不在POS日期下拉可选范围（%s ~ %s），按规则选择最早可选日期 %s",
+                    target.isoformat(),
+                    min(item[0] for item in candidates).isoformat(),
+                    max(item[0] for item in candidates).isoformat(),
+                    chosen[0].isoformat(),
+                )
         chosen_date, cx, cy = chosen
         self.logger.info(
             "日期下拉OCR识别结果: %s",
@@ -161,14 +490,7 @@ class VisualPOSDriver(POSDriver):
         )
         pyautogui.click(cx, cy)
         self._sleep()
-        if clamped:
-            self.logger.warning(
-                "目标日期 %s 不在POS下拉可选日期中，已选择最早可选日期 %s",
-                target.isoformat(),
-                chosen_date.isoformat(),
-            )
-        else:
-            self.logger.info("已点击选择单据日期: %s", chosen_date.isoformat())
+        self.logger.info("已点击选择单据日期: %s", chosen_date.isoformat())
         self._verify_selected_date_ocr(target=chosen_date, field_box=field_box)
 
     def _select_order_date_by_index(self, target: date) -> None:
@@ -259,7 +581,24 @@ class VisualPOSDriver(POSDriver):
         先用 OCR 精确定位日期值，定位失败时再按模板宽度估算偏移。
         """
 
-        match = self._try_find_template("date_label", timeout=self.config.default_timeout_seconds)
+        # 日期值的位置在同一窗口内是固定的；首次成功定位后缓存，后续订单
+        # 直接复用。可省掉每单一次日期标签模板匹配 + 一次 ~2.2s 的 OCR
+        # ——实测每单日期选择耗时 6.5s，其中 2.6s 花在重复定位上。
+        window_region = self._window_region()
+        cached = getattr(self, "_date_field_box_cache", None)
+        if cached is not None and cached[0] == window_region:
+            vx, vy, vw, vh = cached[1]
+            self.logger.info(
+                "日期值字段复用缓存: x=%s, y=%s, w=%s, h=%s（点击 x=%s, y=%s）",
+                vx, vy, vw, vh, vx + vw // 2, vy + vh // 2,
+            )
+            return cached[1]
+        # 只做一次快速匹配（整模板 → 左侧静态文字兜底）。原实现等
+        # default_timeout_seconds（10s）：模板因日期数字变化而失配时，
+        # 每单选日期前都要白等满 10 秒才退回坐标兜底。
+        match = self._match_window_templates(["date_label"]).get(
+            "date_label", MatchResult(name="date_label", found=False, message="未匹配")
+        )
         if match.found and match.x is not None and match.y is not None:
             label_w = int(match.width or 0)
             label_h = int(match.height or 24)
@@ -275,6 +614,7 @@ class VisualPOSDriver(POSDriver):
                     "日期值字段OCR定位: x=%s, y=%s, w=%s, h=%s（点击 x=%s, y=%s）",
                     vx, vy, vw, vh, vx + vw // 2, vy + vh // 2,
                 )
+                self._date_field_box_cache = (window_region, (vx, vy, vw, vh))
                 return vx, vy, vw, vh
             # 第二步：OCR 定位失败时按经验偏移估算
             # 从截图实测：标签 w=68，冒号~12px，日期值宽~72px
@@ -286,7 +626,9 @@ class VisualPOSDriver(POSDriver):
                 "日期值OCR定位失败，估算偏移: x=%s, y=%s, w=%s, h=%s（冒号宽 %s）",
                 value_x, match.y, value_w, label_h, colon_w,
             )
-            return value_x, match.y, value_w, label_h
+            estimated = (value_x, match.y, value_w, label_h)
+            self._date_field_box_cache = (window_region, estimated)
+            return estimated
         point = self.config.points.get("date_input")
         if point is None:
             raise POSDriverError(f"无法定位单据日期控件: 模板未识别且未配置 date_input 坐标，原因: {match.message}")
@@ -295,7 +637,9 @@ class VisualPOSDriver(POSDriver):
         width = int(300 / 2880 * window_region[2])
         height = int(70 / 1800 * window_region[3])
         self.logger.warning("单据日期模板未识别，使用 date_input 坐标兜底: x=%s, y=%s", x, y)
-        return x - width // 2, y - height // 2, width, height
+        fallback = (x - width // 2, y - height // 2, width, height)
+        self._date_field_box_cache = (window_region, fallback)
+        return fallback
 
     def _locate_date_value_by_ocr(
         self,
@@ -417,8 +761,11 @@ class VisualPOSDriver(POSDriver):
         right = min(fx + fw + int(420 / 2880 * window_region[2]), window_region[0] + window_region[2])
         # 上方：留 9 行日期的空间（每行约 26px，约 234px，按窗口高度的 22%）
         top_extra = max(234, int(window_region[3] * 0.22))
-        # 下方：留 5 行以防下拉方向向下
-        bottom_extra = max(140, int(window_region[3] * 0.13))
+        # 下方：实测日期下拉是向下展开的（2026-12-21 实机：字段在 y≈180，
+        # 8 个候选一直排到 y≈470）。原来只留 13% 高度（≈152px），OCR 区域
+        # 到 y≈354 就被截断，只能读到最上面 3 行，于是 12-14 被误判为
+        # “不在可选日期中”并钳制选了 12-15。这里留 35% 高度覆盖整个下拉列表。
+        bottom_extra = max(140, int(window_region[3] * 0.35))
         top = max(fy - top_extra, window_region[1])
         bottom = min(fy + fh + bottom_extra, window_region[1] + window_region[3])
         return left, top, right - left, bottom - top
@@ -553,21 +900,27 @@ class VisualPOSDriver(POSDriver):
     def enter_item(self, item: OrderItem) -> None:
         self._activate_window()
         repetitions = max(1, item.quantity) if self.config.quantity_update_strategy == "repeat_barcode" else 1
-        before_signature = self._item_list_signature()
-        before_qty = self._read_total_quantity_snapshot()
+        # 只有在「录入前列表里根本没有商品行」时，item_list_row 模板的出现才能
+        # 当作新增商品的证据；列表已有行时它永远能命中，不能说明刚刚加了什么。
+        row_template_before = self._match_window_templates(["item_list_row"]).get("item_list_row")
+        row_template_absent_before = not (row_template_before and row_template_before.found)
         for i in range(repetitions):
+            # 每一轮都重新采样「回车前」状态：重复录入同一条码时，上一轮结束后的
+            # 总数量/签名才是这一轮的基准。期望增量恒为 1（不是 i+1！）。
+            before_signature = self._item_list_signature()
+            before_qty = self._read_total_quantity_snapshot()
             self._enter_item_once(item.barcode)
-            # 每一次回车后的判定都允许：总数量 相对"循环开始前" +(i+1)
-            expected_delta_after = i + 1
             self._wait_for_item_added(
                 item.barcode,
                 before_signature=before_signature,
                 before_total_quantity=before_qty,
-                expected_total_delta=expected_delta_after,
+                expected_total_delta=1,
                 expected_barcode_suffix=item.barcode[-8:],
+                # 第 2 次及以后重复录入同一条码时，条码早就出现在表格里了，
+                # 不能再把「OCR 读到这个条码」当成「刚刚加入成功」。
+                barcode_already_present=(i > 0),
+                allow_row_template=row_template_absent_before and i == 0,
             )
-            before_signature = self._item_list_signature()
-            before_qty = self._read_total_quantity_snapshot()
         if item.quantity > 1 and self.config.quantity_update_strategy != "repeat_barcode":
             self._update_item_quantity(item)
         elif item.quantity > 1:
@@ -615,8 +968,11 @@ class VisualPOSDriver(POSDriver):
             expected[item.barcode] = expected.get(item.barcode, 0) + item.quantity
 
         region = self._items_ocr_region()
-        lines = [line for line in read_lines(region) if line.confidence >= self.config.ocr_min_confidence]
-        quantity_header_x = next((line.center_x for line in lines if line.text.strip() == "数量"), None)
+        all_lines = [line for line in read_lines(region) if line.confidence >= self.config.ocr_min_confidence]
+        quantity_header_x = next((line.center_x for line in all_lines if line.text.strip() == "数量"), None)
+        # 只保留真实商品行：items OCR 区域在 1174px 高的窗口上会带上表头上方
+        # 的「挂单数/POS单号」行，其中的 POS 单号数字会被误当成订单外条码。
+        lines = self._item_table_data_lines(all_lines)
         window_region = self._window_region()
         rows = group_lines_by_row(lines, tolerance=max(24, int(0.02 * window_region[3])))
 
@@ -690,6 +1046,45 @@ class VisualPOSDriver(POSDriver):
             int(window_region[3] * 0.54),
         )
 
+    _ITEM_HEADER_TOKENS = ("数量", "条码", "品名", "序号")
+    _NON_ITEM_LINE_TOKENS = (
+        "挂单数",
+        "POS单号",
+        "P0S单号",
+        "销售单号",
+        "营业员",
+        "月开卡",
+        "单据日期",
+        "零售类型",
+    )
+
+    def _item_table_data_lines(self, lines: list) -> list:
+        """从 items OCR 区域的文本行中只留下真实商品行。
+
+        实机问题（2026-12-21）：窗口高约 1174 时，窗口高度 18% 起的 items OCR
+        区域会刚好把表头上方的「挂单数：0 POS单号：A626122114qh197620001」
+        这一行也扫进来；该行里的 POS 单号会被 find_barcode_runs 当成两个条码
+        （62612211、197620001），导致 verify_items 报「POS列表中存在订单外的
+        条码」。表头（序号/条码/数量…）以下才是商品行，表头上方的单号/营业员
+        等抬头信息行必须丢弃。
+        """
+        if not lines:
+            return []
+        header_y = None
+        for token in self._ITEM_HEADER_TOKENS:
+            hits = [line.center_y for line in lines if line.text.strip() == token]
+            if hits:
+                header_y = min(hits)
+                break
+        data: list = []
+        for line in lines:
+            if header_y is not None and line.center_y <= header_y:
+                continue
+            if any(token in line.text for token in self._NON_ITEM_LINE_TOKENS):
+                continue
+            data.append(line)
+        return data
+
     def _total_quantity_region(self) -> ScreenRegion:
         """右下角面板显示 总数量/原金额/合计（参考：x≈0.87w, y≈0.76h）。"""
 
@@ -705,7 +1100,13 @@ class VisualPOSDriver(POSDriver):
         )
 
     def _read_quantity_cell(self, column_x: int, row_y: int) -> int | None:
-        """对单个数量单元格执行 OCR（裁剪并放大 4 倍）。"""
+        """对单个数量单元格执行 OCR（裁剪并放大 4 倍）。
+
+        实机问题（2026-12-21 16:57）：数量列 x≈757 的 ±70px 裁剪会把左侧
+        相邻单元格「品名」的尾巴（如 T恤DB3236222）一起 OCR 进来；先读到的
+        '22' 被当成数量返回 → 期望 1 却报「POS显示 22」。这里不再取第一条，
+        而是取中心最靠近数量列中心的那条候选，并限制最大偏移。
+        """
 
         from order_entry_bot.ocr import read_lines
 
@@ -714,11 +1115,26 @@ class VisualPOSDriver(POSDriver):
         top = max(row_y - 35, window_region[1])
         right = min(column_x + 70, window_region[0] + window_region[2])
         bottom = min(row_y + 35, window_region[1] + window_region[3])
+        candidates: list[tuple[float, int, object]] = []
         for line in read_lines((left, top, right - left, bottom - top), scale=4.0):
             quantity = parse_quantity_text(line.text)
             if quantity is not None:
-                return quantity
-        return None
+                candidates.append((abs(line.center_x - column_x), quantity, line))
+        if not candidates:
+            return None
+        distance, quantity, line = min(candidates, key=lambda item: item[0])
+        max_distance = max(45.0, window_region[2] * 0.025)
+        if distance > max_distance:
+            self.logger.warning(
+                "数量单元格OCR读数偏离数量列中心 %.0fpx（阈值 %.0f），已忽略: 原文=%r x=%s",
+                distance, max_distance, line.text, line.center_x,
+            )
+            return None
+        self.logger.info(
+            "数量单元格OCR: 数量=%s (x=%.0f, 距列中心%.0fpx, 原文=%r)",
+            quantity, line.center_x, distance, line.text,
+        )
+        return quantity
 
     def _verify_total_quantity(self, expected_total: int) -> None:
         """将 POS 总数量标签与期望总数进行交叉校验。"""
@@ -741,24 +1157,32 @@ class VisualPOSDriver(POSDriver):
         self.logger.info("总数量交叉校验通过: %s", total)
 
     def _capture_checkbox_pixels(self) -> tuple[list[int], int] | None:
-        """截取 select_all 复选框区域的灰度像素。
+        """截取 select_all 整块模板区域的灰度像素（供点击前后对比）。
 
-        返回 (pixels_list, width) 或 None（模板未找到/截图失败）。
+        实机：select_all 模板 38×42 本身就只有复选框（四周留白），并不像旧
+        注释说的“左侧复选框+右侧文字”。旧实现只截左侧 40%（15px）是看不到
+        对勾的（勾选前后差异仅约0.6%）；现在截整块 38×42，实测勾选后
+        像素差异约4.3%。
+
+        并且记住这个区域：点击之后复选框外观改变，未勾选模板会失配
+        （_try_find_template 要白等满 3 秒），所以点击后直接复用基准坐标
+        截图，不再重新匹配模板。
         """
-        match = self._try_find_template("select_all", timeout=3.0)
-        if not match.found or match.x is None or match.y is None or match.width is None or match.height is None:
-            return None
+        box = getattr(self, "_checkbox_box", None)
+        if box is None:
+            match = self._try_find_template("select_all", timeout=3.0)
+            if not match.found or match.x is None or match.y is None or match.width is None or match.height is None:
+                return None
+            box = (int(match.x), int(match.y), int(match.width), int(match.height))
+            self._checkbox_box = box
         try:
             from order_entry_bot.vision import screenshot_image
         except Exception:
             return None
         try:
-            left, top, w, h = match.x, match.y, match.width, match.height
-            # 复选框位于模板左侧，约占宽度 35~40%
-            cb_w = int(w * 0.40)
-            cb_h = h
-            image = screenshot_image(region=(left, top, cb_w, cb_h)).convert("L")
-            return list(image.getdata()), cb_w
+            left, top, w, h = box
+            image = screenshot_image(region=(left, top, w, h)).convert("L")
+            return list(image.getdata()), w
         except Exception as exc:
             self.logger.debug("复选框截图失败: %s", exc)
             return None
@@ -816,6 +1240,8 @@ class VisualPOSDriver(POSDriver):
 
     def select_all_items(self) -> None:
         self._activate_window()
+        # 每单重新定位复选框（窗口/页面可能移动）；定位结果会在点击后复用
+        self._checkbox_box = None
         # 先尝试判断是否已勾选（深色像素法），若已勾选则直接跳过
         already_checked = self._is_select_all_checked()
         if already_checked is True:
@@ -843,26 +1269,23 @@ class VisualPOSDriver(POSDriver):
                 return
             after_pixels, _ = after
             diff_ratio = self._pixel_diff_ratio(baseline_pixels, after_pixels)
-            is_checked = self._is_select_all_checked()
             self.logger.info(
-                "全选校验 (尝试 %s/%s, 微调(%s,%s)): 像素差异 %.1f%%, 深色判定=%s",
-                attempt + 1, max_attempts, ndx, ndy, diff_ratio * 100, is_checked,
+                "全选校验 (尝试 %s/%s, 微调(%s,%s)): 整块复选框像素差异 %.1f%%",
+                attempt + 1, max_attempts, ndx, ndy, diff_ratio * 100,
             )
-            # 判定成功条件：深色像素法确认已勾选，或点击前后像素明显变化（点击生效）
-            if is_checked is True:
-                self.logger.info(
-                    "已点击商品列表全选并校验通过 (尝试 %s/%s, 微调(%s,%s)): 复选框已勾选",
-                    attempt + 1, max_attempts, ndx, ndy,
-                )
-                return
+            # 判定成功条件：点击前后整块复选框像素明显变化（点击生效）。
+            # 不再调用 _is_select_all_checked()：勾选后未勾选模板会失配，
+            # 它内部的模板匹配又要白等 3 秒；而且旧实现只裁左侧 40% 看不到对勾。
             if diff_ratio > 0.03:
-                # 状态发生了变化但深色法未判定为勾选，可能是之前已勾选被本次点击取消了，补点一次切回
-                self.logger.info("检测到状态变化但深色法未判定勾选，补点一次切回勾选态")
-                self._click_node_or_point("select_all", "select_all", required=True, nudge_x=ndx, nudge_y=ndy)
-                time.sleep(0.3)
+                # 像素相对点击前已经明显变化 = 这次点击生效（从「未勾选」变成了
+                # 「已勾选」的另一种样式）。旧实现在这里还会「补点一次切回」，
+                # 若深色像素法对浅色/彩色选中态漏判，第二次点击就把刚勾上的
+                # 全选又取消了，后续 F9 只会改到单行商品——金额校验随之失败。
+                # 这里不再补点，直接以「状态已变化」为通过依据。
                 self.logger.info(
-                    "已点击商品列表全选并校验通过 (尝试 %s/%s, 微调(%s,%s)): 复选框状态已切换",
+                    "已点击商品列表全选并校验通过 (尝试 %s/%s, 微调(%s,%s)): 点击前后像素变化 %.1f%%（状态已切换，不再补点）",
                     attempt + 1, max_attempts, ndx, ndy,
+                    diff_ratio * 100,
                 )
                 return
         raise POSDriverError(
@@ -916,7 +1339,8 @@ class VisualPOSDriver(POSDriver):
         except Exception:
             return False
         try:
-            for line in read_lines(self._items_ocr_region()):
+            lines = self._item_table_data_lines(read_lines(self._items_ocr_region()))
+            for line in lines:
                 if line.confidence < 0.4:
                     continue
                 if find_barcode_runs(line.text):
@@ -968,20 +1392,16 @@ class VisualPOSDriver(POSDriver):
             confirmed = False
             try:
                 from order_entry_bot.ocr import read_lines as _rl_bd
-                region = self._window_region()
-                wl, wt, ww, wh = region
-                # 弹框通常在 POS 窗口中央：中央 60% × 中央 60%
-                cx1 = wl + int(ww * 0.20)
-                cy1 = wt + int(wh * 0.20)
-                cx2 = wl + int(ww * 0.80)
-                cy2 = wt + int(wh * 0.80)
+                # 用与折扣弹框一致的紧凑弹框区域（批量提示框也在窗口上部中央），
+                # 不再对整个「中央 60%×60%」做大区域 OCR。
+                cx1, cy1, cw, ch = self._dialog_ocr_region()
                 batch_keywords = ("批量", "选中", "项", "改价", "统一", "确认", "确定", "全部")
                 found_any = False
                 best_btn_cx: int | None = None
                 best_btn_cy: int | None = None
                 best_dialog_cx: int | None = None
                 best_dialog_cy: int | None = None
-                for line in _rl_bd((cx1, cy1, cx2 - cx1, cy2 - cy1)):
+                for line in _rl_bd((cx1, cy1, cw, ch)):
                     if line.confidence < 0.5:
                         continue
                     if any(k in line.text for k in batch_keywords):
@@ -1035,6 +1455,17 @@ class VisualPOSDriver(POSDriver):
                 self._sleep()
             else:
                 self.logger.info("未检测到多商品批量改折扣提示框，继续查找改折扣弹框")
+        # 实机问题（2026-12-21 16:18）：点完批量提示的「确定」后只 sleep 了约
+        # 0.45s，「修改总额折扣界面」还在渲染过渡中，special_price_radio 模板
+        # 会在别处误命中（y=89, conf=0.918）。错误参考 y 让
+        # _ocr_check_discount_input_present 的「距 radio 下方≥60px」判断把静态
+        # 「特价：」行当成已出现的新输入标签 → 误判为已选中特价 → 不点 radio，
+        # 直接把金额写进默认聚焦的「折扣率」输入框。必须先等弹框真正出现。
+        if not self._wait_for_discount_dialog():
+            raise POSDriverError("按总额折扣快捷键后未等到「修改总额折扣界面」弹框，已中止本单")
+        # 每一单都重新确定「特价」单选行的纵向位置，不再沿用上一单的点击坐标
+        # （POS 窗口被移动/缩放后旧坐标会让 "是否已选中" 的判断失准）。
+        self._refresh_special_radio_reference()
         # ---------- 选中"特价"单选按钮 ----------
         self._select_special_price_radio()
         # ---------- 折扣弹框上 输入金额 + 点击确定 ----------
@@ -1065,10 +1496,7 @@ class VisualPOSDriver(POSDriver):
                 self.logger.warning("填入路径「%s」执行异常: %s", attempt_name, exc)
                 continue
             try:
-                self._verify_total_discount_applied(
-                    order,
-                    window_closed_timeout=self.config.discount_dialog_close_timeout_seconds,
-                )
+                self._verify_total_discount_applied(order)
             except POSDriverError as exc:
                 last_error = exc
                 self.logger.warning("填入路径「%s」后金额强校验未通过: %s", attempt_name, exc)
@@ -1151,6 +1579,81 @@ class VisualPOSDriver(POSDriver):
             self.logger.debug("检测特价输入标签失败: %s", exc)
             return False
 
+    def _refresh_special_radio_reference(self) -> None:
+        """用当前窗口的实时画面刷新「特价」单选行的纵向参考位置。
+
+        旧实现把上一单点击 radio 的 y 坐标留作下一单的参考。只要 POS 窗口被
+        移动/缩放过，这个旧坐标就不再对应当前弹框里的 radio 行，
+        ``_ocr_check_discount_input_present`` 的「距 radio 下方 60px 以上」判断
+        会得出错误的"已选中/未选中"结论。每单在选中 radio 之前重新取一次
+        （模板命中优先，其次用配置的相对坐标），彻底避免跨单的陈旧状态。
+        """
+
+        # 先用 OCR 找弹框里静态的「特价：」标签行：它和 radio 圆圈在同一行，
+        # 是当前画面的真实位置。模板匹配在弹框刚打开时的过渡帧可能误命中
+        # 别处（实测 y=89 / conf=0.918），不能无条件采信。
+        # 弹框刚弹出/淡入的过渡帧里 OCR 偶尔会把标题残影认成一条 y=93 的
+        # 「特价：」行；模板匹配也会在别处误命中（y=89）。实测真正的特价行
+        # 在窗口高度约 27% 处（1174 高窗口 y≈313），所以只接受
+        # 15%~45% 范围内的参考 y，并重试等待画面稳定。
+        for _attempt in range(3):
+            label_y = self._ocr_special_price_label_y()
+            if self._special_radio_y_is_plausible(label_y):
+                self._last_radio_cy = int(label_y)
+                self.logger.info("特价单选参考行: OCR标签 y=%s", self._last_radio_cy)
+                return
+            if label_y is not None:
+                self.logger.info(
+                    "特价单选参考行: OCR标签 y=%s 不在合理范围（可能弹框仍在动画），重试",
+                    label_y,
+                )
+            time.sleep(0.25)
+        match = self._match_window_templates(["special_price_radio"]).get("special_price_radio")
+        if (
+            match is not None
+            and match.found
+            and match.center is not None
+            and self._special_radio_y_is_plausible(match.center[1])
+        ):
+            self._last_radio_cy = int(match.center[1])
+            self.logger.info("特价单选参考行: 模板命中 y=%s (confidence=%.3f)", self._last_radio_cy, match.confidence)
+            return
+        point = self.config.points.get("special_price_radio")
+        if point is not None:
+            _, y = scaled_point_in_region(point, self._window_region())
+            self._last_radio_cy = int(y)
+            self.logger.info("特价单选模板未命中，参考行取配置坐标 y=%s", self._last_radio_cy)
+            return
+        self._last_radio_cy = None
+        self.logger.warning("无法确定特价单选的参考行（模板与配置坐标都不可用）")
+
+    def _special_radio_y_is_plausible(self, y: int | float | None) -> bool:
+        """特价单选行是否落在弹框中部的合理纵向区间（15%~45% 窗高）。"""
+        if y is None:
+            return False
+        try:
+            _, wt, _, wh = self._window_region()
+            return wt + int(wh * 0.15) <= float(y) <= wt + int(wh * 0.45)
+        except Exception:
+            return True
+
+    def _ocr_special_price_label_y(self) -> int | None:
+        """OCR 定位折扣弹框里静态的「特价：」标签行中心 y（与 radio 同一行）。"""
+        try:
+            from order_entry_bot.ocr import read_lines
+        except Exception:
+            return None
+        try:
+            for line in read_lines(self._dialog_ocr_region()):
+                if line.confidence < 0.45:
+                    continue
+                text = line.text.replace(" ", "")
+                if "特价" in text and ("：" in text or ":" in text) and "￥" not in text and "¥" not in text:
+                    return int(line.center_y)
+        except Exception as exc:
+            self.logger.debug("OCR 定位特价标签行失败: %s", exc)
+        return None
+
     def _select_special_price_radio(self) -> None:
         """选中 F9 折扣弹框中的"特价"单选按钮。
 
@@ -1168,12 +1671,23 @@ class VisualPOSDriver(POSDriver):
           4) 全部尝试失败后再给一次宽限复检，仍未出现输入标签才抛错。
         """
 
+        if self._last_radio_cy is None:
+            self._refresh_special_radio_reference()
         nudge_deltas = [(0, 0), (-8, 0), (+8, 0), (0, -4), (0, 4)]
 
-        # 1) 已经选中就直接跳过：重复点击有可能把已选中的 radio 点掉
-        if self._dialog_has_special_price_input(self._last_radio_cy):
-            self.logger.info("折扣弹框中\"特价\"已处于选中态，跳过点击")
-            return
+        # 1) 是否已选中只看 radio 圆心像素：模板定位到圆心 → 像素探针。
+        #    不再先跑两次 OCR 的 _dialog_has_special_price_input（实测单次
+        #    0.4~0.7s，2次+0.3s间隔共约1.4s/单），也不会再有“静态的特价：
+        #    标签被误判为已出现输入标签”的假阳性（2026-12-21 16:18 事故）。
+        #    圆心已填充才允许跳过点击。
+        match = self._try_find_template("special_price_radio", timeout=1.0)
+        if match.found and match.center is not None:
+            dx, dy = self._node_click_offset("special_price_radio", match)
+            if self._is_radio_filled(
+                int(match.center[0] + dx), int(match.center[1] + dy)
+            ):
+                self.logger.info("折扣弹框中\"特价\"已处于选中态（圆心已填充），跳过点击")
+                return
 
         for attempt_i, (ndx, ndy) in enumerate(nudge_deltas):
             if self.should_stop and self.should_stop():
@@ -1218,10 +1732,23 @@ class VisualPOSDriver(POSDriver):
     def _confirm_discount_dialog(self) -> None:
         """点击折扣弹框的"确认/确定"按钮（优先 OCR 定位，其次模板/坐标）。
 
-        找不到按钮时不再硬失败：弹框可能已经被上一次回车提交并关闭。
-        真正的判定统一交给后续的 ``_verify_total_discount_applied``——
-        金额对不上就会中止批次，不会漏放错误订单。
+        性能要点：模板兜底只等 ``discount_confirm_timeout_seconds``（默认 0.8s）。
+        旧实现用的是 ``default_timeout_seconds``（10s）——如果按下回车时弹框
+        已经提交并关闭，这里还要对着收银页面白等满 10 秒才去校验金额，这就是
+        「改完订单总额之后校验时间太长」的最大来源。
+
+        安全性：OCR 和模板都没找到按钮时，先确认弹框是否还开着。弹框已关闭
+        就直接返回（交给金额强校验收尾）；只有确认弹框还开着才按坐标兜底，
+        避免对着已经关闭的弹框位置盲点收银主界面。
         """
+
+        # 回车提交后弹框通常立刻就关了。先用一次单模板匹配看「折扣确定」是否
+        # 还在：不在 → 再用一次 OCR 确认已关闭就直接返回。旧路径即使已关闭
+        # 也要先 OCR 找按钮（≈0.9s）→ 模板等满 0.8s → OCR 判断关闭（≈0.8s）。
+        if not self._discount_dialog_template_visible():
+            if not self._dialog_still_open():
+                self.logger.info("折扣弹框已关闭（回车可能已提交），无需再点确定按钮")
+                return
 
         confirm_pos = self._ocr_locate_dialog_button(("确认", "确定"))
         if confirm_pos is not None:
@@ -1231,10 +1758,35 @@ class VisualPOSDriver(POSDriver):
             self.logger.info("OCR定位折扣确定按钮并点击: screen=(%s, %s)", x, y)
             self._sleep()
             return
-        try:
-            self._click_node_or_point("discount_confirm", "discount_confirm", required=True)
-        except POSDriverError as exc:
-            self.logger.warning("未能定位折扣确定按钮（弹框可能已关闭），交由金额强校验收尾: %s", exc)
+
+        template_match = self._try_find_template(
+            "discount_confirm", timeout=self.config.discount_confirm_timeout_seconds
+        )
+        if template_match.found and template_match.center is not None:
+            dx, dy = self._node_click_offset("discount_confirm", template_match)
+            center_x, center_y = template_match.center
+            require_visual_dependencies()
+            pyautogui.click(int(center_x + dx), int(center_y + dy))
+            self.logger.info(
+                "模板定位折扣确定按钮并点击: screen=(%s, %s) confidence=%.3f",
+                center_x + dx, center_y + dy, template_match.confidence,
+            )
+            self._sleep()
+            return
+
+        if not self._dialog_still_open():
+            self.logger.info("折扣弹框已关闭（回车可能已提交），无需再点确定按钮")
+            return
+
+        point = self.config.points.get("discount_confirm")
+        if point is not None:
+            try:
+                x, y = self._click_point(point)
+                self.logger.warning("折扣确定按钮模板未识别，已使用 POS 窗口坐标兜底: x=%s, y=%s", x, y)
+                return
+            except Exception as exc:
+                self.logger.warning("折扣确定按钮坐标兜底失败: %s", exc)
+        self.logger.warning("未能定位折扣确定按钮（弹框仍开着），交由金额强校验收尾")
 
     # 折扣弹框上的特征标签：只要能 OCR 到其中之一，就说明弹框还开着。
     # 用"文字"而不是"模板是否命中"做判据——模板在不同分辨率下经常匹配不上，
@@ -1262,6 +1814,21 @@ class VisualPOSDriver(POSDriver):
             self.logger.debug("弹框关闭检测异常: %s", exc)
         return False
 
+    def _wait_for_discount_dialog(self, timeout: float = 4.0) -> bool:
+        """轮询等待 F9「修改总额折扣界面」弹框真正出现（最多 timeout 秒）。
+
+        只在刚点完「批量提示确认」后稍等一次 sleep 不够：弹框动画期间画面
+        里还没有弹框，special_price_radio 模板可能误命中其它区域，导致后续
+        「特价是否已选中」的判断错误（进而把金额写进折扣率输入框）。
+        """
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            if self._dialog_still_open():
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.15)
+
     def _wait_for_dialog_closed(self, timeout: float) -> bool:
         """轮询等待折扣弹框关闭，返回 True 表示已确认关闭。
 
@@ -1277,52 +1844,127 @@ class VisualPOSDriver(POSDriver):
                 return False
             time.sleep(0.2)
 
-    def _verify_total_discount_applied(self, order: Order, window_closed_timeout: float) -> None:
-        """F9 折扣弹框点击"确定"后，强校验底部应收金额是否已更新为期望总额。
+    def _verify_total_discount_applied(self, order: Order, window_closed_timeout: float | None = None) -> None:
+        """F9 折扣弹框点击"确定"后，强校验底部收银金额是否已更新为期望总额。
 
-        做两件事：
-        1) 轮询等待弹框关闭（而不是固定 sleep）；超时仍能读到"特价/应付金额/优惠金额"
-           等标签，说明弹框没关掉（可能点到了空白/点错了按钮） -> 抛错终止。
-        2) OCR 扫描收银页面底部应收金额栏：必须匹配 order.total_received，否则抛错终止。
+        直接轮询底部金额区域（小区域 OCR）：读到期望金额立即返回；金额尚未
+        刷新就隔一小段时间再读，直到 ``discount_verify_timeout_seconds`` 用完。
+
+        相比旧实现（先对整块弹框区域 OCR 判断是否关闭 → 再等 order_total_amount
+        模板最多 2 秒 → 最后只校验一次金额）：
+          * 成功路径通常只需一次小区域 OCR（约 0.3~0.5s）；
+          * 金额刷新慢时不会立刻误报失败，而是在超时内继续轮询；
+          * 超时后区分「弹框还开着」和「弹框已关但金额不对」，给对应的报错。
+
+        ``window_closed_timeout`` 仅保留给旧调用方：不传时使用
+        ``discount_verify_timeout_seconds``。
         """
 
         expected = order.total_received
-        # --- 步骤 1：等待弹框消失（轮询，关掉就立刻返回）---
-        if window_closed_timeout > 0:
-            closed = self._wait_for_dialog_closed(window_closed_timeout)
-        else:
-            closed = not self._dialog_still_open()
-        if not closed:
-            # 尝试按一下 ESC 关闭残留弹框，避免后续操作全乱
-            self._press("esc")
-            self._sleep()
-            raise POSDriverError(
-                "F9折扣弹框未正常关闭（改价确定按钮可能点错/未生效），"
-                "已按ESC尝试关闭。本次订单中止，请检查特价单选、输入位置、确定按钮是否匹配。"
-            )
+        timeout = (
+            self.config.discount_verify_timeout_seconds
+            if window_closed_timeout is None
+            else float(window_closed_timeout)
+        )
+        timeout = max(0.0, timeout)
+        if not self.config.amount_verify_with_ocr:
+            # 未启用金额 OCR 时退回旧逻辑：只等弹框关闭
+            if not self._wait_for_dialog_closed(timeout):
+                self._press("esc")
+                self._sleep()
+                raise POSDriverError(
+                    "F9折扣弹框未正常关闭（改价确定按钮可能点错/未生效），"
+                    "已按ESC尝试关闭。本次订单中止，请检查特价单选、输入位置、确定按钮是否匹配。"
+                )
+            return
 
-        # --- 步骤 2：复用 OCR 金额校验，但强制 strict=True 不匹配就报错 ---
-        # 超时用独立的 amount_template_timeout_seconds：这里本来就有配置坐标兜底，
-        # 不需要沿用 default_timeout_seconds（10s），否则模板一匹配不上就白等 10 秒。
-        match = self._try_find_template(
-            "order_total_amount",
-            timeout=self.config.amount_template_timeout_seconds,
+        # 只用一次快速模板匹配来定位金额区域（不再等待模板超时）。
+        # 找不到就用配置的 order_total_amount 相对坐标兜底（_amount_ocr_region 内处理）。
+        match = self._match_window_templates(["order_total_amount"]).get(
+            "order_total_amount", MatchResult(name="order_total_amount", found=False, message="未匹配")
         )
         if not match.found and "order_total_amount" not in self.config.points:
             raise POSDriverError(
                 "改价后无法定位底部金额校验区域，缺少 order_total_amount 模板/坐标。"
                 "为避免错误提交，已中止批次。"
             )
-        self._verify_amount_ocr_strict(order, match)
 
-    def _verify_amount_ocr_strict(self, order: Order, amount_match: MatchResult) -> None:
-        """改价后强校验：扫描收银底部金额区域，只要期望金额出现即通过。
+        verify_started = time.monotonic()
+        deadline = verify_started + timeout
+        attempts = 0
+        last_ok = False
+        last_amounts: list[Decimal] = []
+        last_lines: list[str] = []
+        while True:
+            attempts += 1
+            last_ok, last_amounts, last_lines = self._scan_amount_for_expected(order, match)
+            if last_ok and not self._discount_dialog_template_visible():
+                self.logger.info(
+                    "改价强校验通过（第 %s 次轮询，用时约 %.2fs）: 收银区已显示期望金额 %s"
+                    "（扫描到金额=%s）",
+                    attempts,
+                    time.monotonic() - verify_started,
+                    format_money(expected),
+                    [str(a) for a in last_amounts],
+                )
+                return
+            if last_ok:
+                # 金额已对上，但“确定”按钮的模板还看得见：弹框可能还在关闭动画/
+                # 还没真正提交。此时不能直接通过（尤其当订单原价恰好等于目标金额
+                # 时，弹框背后的旧金额也会被读到），继续轮询等它消失。
+                self.logger.info("金额已匹配但折扣确定按钮模板仍可见（弹框可能尚未关闭），继续等待…")
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(max(0.02, float(self.config.discount_verify_poll_seconds)))
 
-        不纠结标签归属（应收/实收/原金额等），直接在 OCR 识别到的所有金额中
-        查找是否存在与 order.total_received 相等的值。
-        """
-        if not self.config.amount_verify_with_ocr:
+        self.logger.info(
+            "改价强校验: 轮询 %s 次（%.1fs）仍未匹配，OCR行数=%s, 扫描到金额=%s, 期望特价=%s",
+            attempts, timeout, len(last_lines), [str(a) for a in last_amounts], format_money(expected),
+        )
+        if last_lines:
+            self.logger.debug("改价强校验 OCR 原始行: %s", last_lines)
+        dialog_open = self._dialog_still_open()
+        if last_ok and not dialog_open:
+            # 模板提示弹框还在，但 OCR 确认弹框已关闭且金额已匹配 → 可以接受
+            self.logger.info(
+                "改价强校验通过：金额已匹配且 OCR 确认折扣弹框已关闭（%s）", format_money(expected)
+            )
             return
+        if dialog_open:
+            self._press("esc")
+            self._sleep()
+            raise POSDriverError(
+                "F9折扣弹框未正常关闭（改价确定按钮可能点错/未生效），"
+                "已按ESC尝试关闭。本次订单中止，请检查特价单选、输入位置、确定按钮是否匹配。"
+            )
+        raise POSDriverError(
+            f"改价后金额强校验失败：{timeout:.1f}s 内轮询 {attempts} 次，收银区扫描到的金额 "
+            f"{[str(a) for a in last_amounts]} 中未找到期望特价 {format_money(expected)}。"
+            "改价可能未生效，或收银区刷新超时，已中止本次订单。"
+        )
+
+    def _discount_dialog_template_visible(self) -> bool:
+        """快速模板判断 F9 折扣弹框的“确定”按钮是否还在画面上。
+
+        OCR 判断「弹框是否还开着」要扫一大块文字（0.5~1.5s）。在金额刚对上的
+        成功路径上，用一张截图 + ``discount_confirm`` 单模板匹配（约 0.1s）先做
+        快速确认；模板若提示还在，则继续轮询而不是立刻通过。模板不可靠时最终
+        仍由 OCR（``_dialog_still_open``）做兜底判断。
+        """
+
+        match = self._match_window_templates(["discount_confirm"]).get("discount_confirm")
+        return bool(match and match.found)
+
+    def _scan_amount_for_expected(
+        self, order: Order, amount_match: MatchResult
+    ) -> tuple[bool, list[Decimal], list[str]]:
+        """扫描一次收银底部金额区域。
+
+        不纠结标签归属（应收/实收/原金额等），只要 OCR 读到的金额里存在与
+        ``order.total_received`` 相等的值即通过。
+        返回 ``(是否匹配, 扫描到的金额列表, OCR 原始文本行)``。
+        """
+
         try:
             from order_entry_bot.ocr import read_lines
         except Exception as exc:
@@ -1334,37 +1976,36 @@ class VisualPOSDriver(POSDriver):
         region = self._amount_ocr_region(amount_match)
         all_amounts: list[Decimal] = []
         all_lines: list[str] = []
-        for line in read_lines(region):
+        try:
+            lines = read_lines(region)
+        except Exception as exc:
+            raise POSDriverError(
+                f"改价后金额强校验失败：金额区域 OCR 异常({exc})，无法确认改价是否生效，为安全中止批次"
+            )
+        for line in lines:
             if line.confidence < self.config.ocr_min_confidence:
                 continue
             all_lines.append(line.text)
-            for a in parse_money(line.text):
-                if a not in all_amounts:
-                    all_amounts.append(a)
-        self.logger.info(
-            "改价强校验: OCR行数=%s, 扫描到金额=%s, 期望特价=%s",
-            len(all_lines), [str(a) for a in all_amounts], format_money(expected),
-        )
-        if all_lines:
-            self.logger.debug("改价强校验 OCR 原始行: %s", all_lines)
-        ok = any(abs(a - expected) <= tolerance for a in all_amounts)
-        if ok:
-            self.logger.info("改价强校验通过: 收银区已显示期望金额 %s", format_money(expected))
-            return
-        raise POSDriverError(
-            f"改价后金额强校验失败：收银区扫描到的金额 {[str(a) for a in all_amounts]} "
-            f"中未找到期望特价 {format_money(expected)}。"
-            "改价可能未生效或收银区尚未刷新，已中止本次订单。"
-        )
+            for amount in parse_money(line.text):
+                if amount not in all_amounts:
+                    all_amounts.append(amount)
+        ok = any(abs(amount - expected) <= tolerance for amount in all_amounts)
+        return ok, all_amounts, all_lines
 
     def checkout(self, order: Order) -> bool:
         self._activate_window()
         if self.config.pre_checkout_verify:
             self._verify_before_checkout(order)
         if self.config.use_checkout_hotkey:
+            self._notify_progress(
+                f"按下 {self.config.checkout_hotkey.upper()} 预提交订单：打开收银界面（订单 {order.order_no}）"
+            )
             self._press(self._normalize_hotkey(self.config.checkout_hotkey))
             self.logger.info("已通过快捷键触发收银: %s", self.config.checkout_hotkey)
         else:
+            self._notify_progress(
+                f"点击「收银」按钮预提交订单：打开收银界面（订单 {order.order_no}）"
+            )
             self._click_node_or_point("checkout", None, required=True)
         self._sleep()
         # VIP 绑定页面预计在此出现，但在繁忙机器上可能显示较慢。
@@ -1377,26 +2018,179 @@ class VisualPOSDriver(POSDriver):
             self.logger.info("未识别VIP绑定页面，已按ESC兜底取消（若页面未弹出该按键落在收银页，无破坏性影响）")
         # VIP取消后，POS需要时间弹出结算确认框。等2秒确保确认框已渲染，否则回车会丢失。
         time.sleep(2.0)
+        self._notify_progress(
+            f"首次回车：确认支付（订单 {order.order_no}，应收 {format_money(order.total_received)}）"
+        )
         self._press("enter")
         self.logger.info("已第一次回车提交订单: %s", order.order_no)
         if not order.requires_print:
             self.logger.info("订单 %s 实收为0，跳过小票打印", order.order_no)
+            if self.config.cancel_print_dialog:
+                self._ensure_cashier_ready_after_checkout(order)
             return False
-        # 提单后需要间隔一段时间再回车才能调起打印小票框
+        # 提单后仍需间隔一段时间按第二次回车（即使 POS 没有开启自动打印，
+        # 这第二次回车仍是完成/确认当前结算所必需的）。区别只在于：
+        # print_after_checkout=False 时不会再弹打印/另存为窗口，直接等收银页就绪。
         time.sleep(self.config.print_key_delay_seconds)
+        self._notify_progress(f"第二次回车：最终结单（订单 {order.order_no}）")
         self._press("enter")
-        self.logger.info("已第二次回车触发小票打印: %s", order.order_no)
+        if self.config.print_after_checkout:
+            self.logger.info("已第二次回车触发小票打印: %s", order.order_no)
+        else:
+            self.logger.info("已第二次回车确认订单（POS 未开启自动打印）: %s", order.order_no)
         if self.config.cancel_print_dialog:
-            # 打印框出现后稍等再取消，避免框未渲染就按ESC
-            time.sleep(self.config.dialog_detect_timeout_seconds)
-            if self._dialog_present("print_dialog"):
-                self._press("esc")
-                self.logger.info("已识别Windows打印框并按ESC取消: %s", order.order_no)
+            if self.config.print_after_checkout:
+                self._dismiss_print_dialog(order)
             else:
-                # 模板匹配失败的打印对话框会吞掉后续所有按键，因此保留传统的盲按 ESC 作为兜底。
-                self._press("esc")
-                self.logger.info("未识别到Windows打印框模板，已按ESC兜底取消: %s", order.order_no)
-        return True
+                self.logger.info("print_after_checkout=False：跳过打印/另存为窗口轮询")
+            # 取消打印框之后，POS 还要切回空白收银页（收银确认框 / 另存为对话框
+            # 可能还在）。以前是直接 return，下一单的 prepare_cashier 用一次短
+            # 模板检查去撞这个过渡态，经常报「未停留在收银页面」——这就是
+            # 「录完一单之后识别出问题」的主要来源。现在等页面真正恢复再继续。
+            self._ensure_cashier_ready_after_checkout(
+                order, check_print_windows=self.config.print_after_checkout
+            )
+        return self.config.print_after_checkout
+
+    def _print_dialog_windows(self) -> list:
+        """按窗口标题查找 Windows 的打印 /「打印输出另存为」等对话框窗口。"""
+
+        try:
+            hwnd = int(getattr(self.window, "_hWnd", 0) or 0)
+            return find_windows_by_title_keywords(
+                self.config.print_dialog_title_keywords,
+                exclude_hwnds={hwnd} if hwnd else (),
+                exclude_pids={os.getpid()},
+            )
+        except Exception as exc:
+            self.logger.debug("按窗口标题查找打印对话框失败: %s", exc)
+            return []
+
+    def _windows_print_dialog_present(self) -> bool:
+        """是否检测到 Windows 的打印 /「打印输出另存为」等对话框窗口。"""
+
+        windows = self._print_dialog_windows()
+        for window in windows:
+            self.logger.debug(
+                "检测到打印/另存为窗口: title=%r hwnd=%s pid=%s",
+                window.title, window.hwnd, window.pid,
+            )
+        return bool(windows)
+
+    def _template_dialog_present(self, template_name: str) -> bool:
+        """单次截图 + 单模板匹配（不轮询等待）。"""
+
+        match = self._match_window_templates([template_name]).get(template_name)
+        return bool(match and match.found)
+
+    def _dismiss_print_dialog(self, order: Order) -> None:
+        """轮询等待打印/另存为对话框出现并按 ESC 取消，而不是固定 sleep 后盲按。
+
+        旧的固定等待（dialog_detect_timeout_seconds）在慢机器上会过早按 ESC：
+        对话框稍后才弹出来，就会残留在屏幕上挡住下一单的所有识别。这里改为：
+          * 轮询「Windows 打印/另存为窗口标题」和旧版 ``print_dialog`` 模板；
+          * 一旦出现就按 ESC，并继续轮询确认它确实消失；
+          * 若期间 POS 已回到空白收银页，说明这一单已经完成，直接结束；
+          * 等待超时仍未发现对话框时，仍保留一次 ESC 兜底（与旧行为一致）。
+        """
+
+        wait_seconds = max(0.0, float(self.config.print_dialog_wait_seconds))
+        poll_seconds = max(0.05, min(float(self.config.print_dialog_poll_seconds), 1.0))
+        deadline = time.monotonic() + wait_seconds
+        dialog_seen = False
+        seen_by_title = False
+        while True:
+            seen_by_title = self._windows_print_dialog_present()
+            if seen_by_title or self._template_dialog_present("print_dialog"):
+                dialog_seen = True
+                break
+            if self._is_cashier_page_clean():
+                # 已经回到空白收银页：没有打印框要取消，直接进入就绪确认
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(poll_seconds)
+
+        if not dialog_seen:
+            # 兼容旧流程：识别不到打印框时也盲按一次 ESC。
+            self._press("esc")
+            self.logger.info(
+                "未检测到打印/另存为对话框或已回到收银页，已按 ESC 兜底: %s", order.order_no
+            )
+            return
+
+        self.logger.info(
+            "已识别打印/另存为对话框（%s）并按 ESC 取消: %s",
+            "Windows 窗口标题" if seen_by_title else "print_dialog 模板",
+            order.order_no,
+        )
+        self._press("esc")
+        close_deadline = time.monotonic() + max(0.5, float(self.config.post_checkout_ready_timeout_seconds))
+        while time.monotonic() < close_deadline:
+            if not self._windows_print_dialog_present() and not self._template_dialog_present("print_dialog"):
+                return
+            time.sleep(poll_seconds)
+        self.logger.warning("按 ESC 后打印/另存为对话框仍未消失: %s", order.order_no)
+
+    def _is_cashier_page_clean(self) -> bool:
+        """当前画面是否是干净的空白收银页（所有必备节点都在）。"""
+
+        try:
+            snapshots = self.inspect_cashier_nodes()
+        except Exception as exc:
+            self.logger.debug("检查收银页是否就绪失败: %s", exc)
+            return False
+        return bool(snapshots) and all(snapshot.found for snapshot in snapshots)
+
+    def _wait_for_cashier_ready(self, timeout: float, check_print_windows: bool = True) -> bool:
+        """轮询等待 POS 回到收银页，超时返回 False。
+
+        等待期间如果又冒出「打印/另存为」窗口（例如打印框在 ESC 之后才出现），
+        会再按一次 ESC 把它关掉，而不是干等到超时。
+        ``check_print_windows=False`` 用于 POS 未开启自动打印的场景：跳过
+        打印窗口的枚举/ESC，只检查收银页是否就绪。
+        """
+
+        timeout = max(0.0, float(timeout))
+        poll_seconds = max(0.05, min(float(self.config.cashier_ready_poll_seconds), 0.5))
+        deadline = time.monotonic() + timeout
+        dismissed_hwnds: set[int] = set()
+        last_dismiss_at = 0.0
+        while True:
+            if self._is_cashier_page_clean():
+                return True
+            if check_print_windows:
+                windows = self._print_dialog_windows()
+                new_windows = [window for window in windows if window.hwnd not in dismissed_hwnds]
+                if new_windows and (time.monotonic() - last_dismiss_at) >= 0.5:
+                    self.logger.info(
+                        "等待收银页就绪时仍检测到打印/另存为窗口（title=%r），按 ESC 取消",
+                        new_windows[0].title,
+                    )
+                    self._press("esc")
+                    dismissed_hwnds.update(window.hwnd for window in new_windows)
+                    last_dismiss_at = time.monotonic()
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(poll_seconds)
+
+    def _ensure_cashier_ready_after_checkout(self, order: Order, check_print_windows: bool = True) -> None:
+        """收银（并取消打印框）后，确认 POS 已回到空白收银页。
+
+        这一步是「录完一单之后」识别失败的防线：等页面真正恢复后再返回，
+        下一单的 prepare_cashier 看到的就是稳定画面。等待超时则直接抛错，
+        避免把还没确认完成的订单记成成功、把错误推迟到下一单。
+        """
+
+        timeout = max(0.0, float(self.config.post_checkout_ready_timeout_seconds))
+        if self._wait_for_cashier_ready(timeout, check_print_windows=check_print_windows):
+            self.logger.info("订单 %s 收银完成，POS 已回到空白收银页", order.order_no)
+            return
+        raise POSDriverError(
+            f"订单 {order.order_no} 收银后 {timeout:.1f}s 内 POS 未回到可录单的收银页面"
+            "（可能仍停留在收银确认 / 打印 / 另存为对话框，或页面未刷新）。"
+            "为避免重复开单，已中止批次；请人工确认该单是否已完成后再决定是否重试。"
+        )
 
     def close(self) -> None:
         self.window = None
@@ -1410,18 +2204,24 @@ class VisualPOSDriver(POSDriver):
     def _wait_for_item_added(
         self,
         barcode: str,
-        before_signature: int | None,
+        before_signature: str | None,
         before_total_quantity: int | None = None,
         expected_total_delta: int = 1,
         expected_barcode_suffix: str | None = None,
+        barcode_already_present: bool = False,
+        allow_row_template: bool = False,
     ) -> None:
         """回车后等待商品进入待售列表。4 条正向判定通道，任意一条命中即成功。
 
         通道（越靠前越可信）：
         1) 总数量面板 增量匹配：before_total_quantity + expected_total_delta
-        2) OCR 扫商品表格：出现与当前期望条码一致的长数字串（或其后缀子串）
-        3) 图片签名变化：item_list_probe 区域哈希与 before_signature 不同
-        4) 模板匹配命中：item_list_row 模板在商品表格中可见
+        2) OCR 扫商品表格：出现与当前期望条码一致的长数字串（或其后缀子串）——
+           仅当该条码本轮之前不在表格里时才启用（重复录入同一条码时会跳过，
+           因为条码本来就一直在列表里，不能证明「刚刚加了一条」）
+        3) 图片签名变化：商品表格区域（不含顶部时间/日期）的哈希与 before_signature 不同
+        4) 模板匹配命中：item_list_row 模板在商品表格中可见 ——
+           仅当「回车前列表还没有商品行」时才启用（列表已有行时模板恒命中，
+           这是旧实现里第二个及以后商品「秒判成功」的假阳性来源）
 
         另有两条"查不到"判定：
         - POS 中央弹窗出现"不存在/无此商品/未找到"等关键词 → 立即判定；
@@ -1462,7 +2262,8 @@ class VisualPOSDriver(POSDriver):
                 return False
             try:
                 region = self._items_ocr_region()
-                for line in _rl_ib(region):
+                lines = self._item_table_data_lines(_rl_ib(region))
+                for line in lines:
                     if line.confidence < 0.4:
                         continue
                     text = line.text
@@ -1496,8 +2297,8 @@ class VisualPOSDriver(POSDriver):
             if _check_qty_delta():
                 return
 
-            # 通道 2：OCR 扫表格条码行
-            if _check_ocr_barcode():
+            # 通道 2：OCR 扫表格条码行（条码此前不在表格里才具备证明力）
+            if not barcode_already_present and _check_ocr_barcode():
                 return
 
             # 通道 3：图片签名变化
@@ -1511,14 +2312,16 @@ class VisualPOSDriver(POSDriver):
                     )
                     return
 
-            # 通道 4：item_list_row 模板命中（只花很短时间避免拖慢循环）
-            row_match = self._try_find_template("item_list_row", timeout=0.15)
-            if row_match.found:
-                self.logger.info(
-                    "模板命中待售商品行，商品 %s 加入成功: confidence=%.3f",
-                    barcode, row_match.confidence,
-                )
-                return
+            # 通道 4：item_list_row 模板命中（仅限回车前列表为空的情况；
+            # 用单次截图匹配，不再等模板超时 0.15s）
+            if allow_row_template:
+                row_match = self._match_window_templates(["item_list_row"]).get("item_list_row")
+                if row_match is not None and row_match.found:
+                    self.logger.info(
+                        "回车前列表为空、现在模板命中待售商品行，商品 %s 加入成功: confidence=%.3f",
+                        barcode, row_match.confidence,
+                    )
+                    return
 
             # 查不到判定：POS 明确提示"商品不存在/查不到"。成本较高（大区域 OCR），
             # 放在正向通道之后、每 0.5s 一次，避免拖慢正常成功路径。
@@ -1539,50 +2342,36 @@ class VisualPOSDriver(POSDriver):
             f"最后签名: {last_signature}; 最后总数量: {last_qty} (回车前: {before_total_quantity})"
         )
 
-    def _item_list_signature(self) -> int | None:
-        point = self.config.points.get("item_list_probe")
-        if point is None:
-            return None
+    def _item_list_signature(self) -> str | None:
+        """商品表格区域的画面签名（16 字节十六进制）。
+
+        旧实现取的是「以 item_list_probe 为中心、整窗宽度、500px 高」的区域，
+        里面包含顶部的日期/时间文字——时间每秒都在变，签名也就每秒都变，
+        于是「签名变化 = 商品已加入」的通道会误报成功。现在只取商品表格
+        区域（与 OCR 校验同一个 items_ocr_region，不含顶部栏），再缩小 4 倍
+        做哈希，既能感知数量/行变化，又不受时间文字影响。
+        """
+
         try:
-            from order_entry_bot.vision import screenshot_image, scaled_point_in_region
-        except Exception:
-            return None
-        try:
-            window_region = self._window_region()
-            x, y = scaled_point_in_region(point, window_region)
-            # 探测区域：
-            #   - 横向：整个 POS 窗口宽度（商品名列可能在最左，金额列在最右）
-            #   - 纵向：以 item_list_probe 点为中心向上 180px / 向下 320px，
-            #     合计 500px 覆盖前 3~5 行；用户没正确配置 probe 点时也不容易漏新行
-            region_left = window_region[0]
-            region_top = max(y - 180, window_region[1])
-            region_width = window_region[2]
-            region_height = min(500, window_region[1] + window_region[3] - region_top)
-            # 缩放到 1/4 再哈希：降低轻微渲染抖动/1px边框变化的误判
-            image = screenshot_image(region=(region_left, region_top, region_width, region_height))
-            small = image.resize(
-                (max(40, region_width // 4), max(16, region_height // 4))
-            ).convert("L")
-            # 取平均灰度做阈值签名（8×平均哈希的简化版）
-            import statistics
-            pixels = list(small.getdata())
-            if not pixels:
+            import hashlib
+
+            region = self._items_ocr_region()
+            if region[2] <= 0 or region[3] <= 0:
                 return None
-            try:
-                threshold = statistics.mean(pixels)
-            except statistics.StatisticsError:
-                threshold = 128
-            bits = 0
-            for i, v in enumerate(pixels):
-                if v >= threshold:
-                    bits |= 1 << (i & 63)
-            return bits ^ hash((region_width, region_height, len(pixels)))
+            image = screenshot_image(region=region)
+            small = image.resize(
+                (max(40, region[2] // 4), max(16, region[3] // 4))
+            ).convert("L")
+            return hashlib.blake2b(small.tobytes(), digest_size=16).hexdigest()
         except Exception as exc:
             self.logger.debug("获取待售列表区域签名失败: %s", exc)
             return None
 
     def _verify_before_checkout(self, order: Order) -> None:
-        row_match = self._try_find_template("item_list_row", timeout=0.8)
+        # 单次截图匹配即可：这里只是“商品列表可见/存在”的辅助确认，没必要等模板超时
+        row_match = self._match_window_templates(["item_list_row"]).get(
+            "item_list_row", MatchResult(name="item_list_row", found=False, message="未匹配")
+        )
         if not row_match.found:
             probe_signature = self._item_list_signature()
             if probe_signature is None:
@@ -1599,7 +2388,9 @@ class VisualPOSDriver(POSDriver):
             self.logger.info("下单前校验完成: 商品存在，期望订单金额=%s", format_money(order.total_received))
             return
 
-        amount_match = self._try_find_template("order_total_amount", timeout=0.8)
+        amount_match = self._match_window_templates(["order_total_amount"]).get(
+            "order_total_amount", MatchResult(name="order_total_amount", found=False, message="未匹配")
+        )
         if amount_match.found:
             self.logger.info("下单前金额区域已识别，订单应收=%s, confidence=%.3f", format_money(order.total_received), amount_match.confidence)
         else:
@@ -1640,17 +2431,28 @@ class VisualPOSDriver(POSDriver):
         return left, top, right - left, bottom - top
 
     def _dialog_ocr_region(self) -> ScreenRegion:
-        """计算当前屏幕上"F9 折扣弹框 / 批量操作提示框 / 其他模式弹框"的扫描区域。
+        """计算 F9 折扣弹框 / 批量操作提示框的 OCR 扫描区域。
 
-        伯俊 POS 的弹框通常位于窗口中央 60% × 中央 70% 区域，足够宽以覆盖
-        F9 的整单折扣大面板，也足够高以匹配"批量操作确认"小提示框。
+        实测（2880×1800 录屏）：
+          * 「修改总额折扣界面」弹框约在窗口 x 31%~66%、y 6%~42%；
+          * 「温馨提示」批量确认框约在 x 38%~62%、y 5%~30%。
+        原来的默认区域是窗口 18%~88% × 12%~88%（约 53% 面积），一次 OCR 要
+        1.5s 左右；现在默认收窄到 x 27%~73%、y 3%~47%（约 20% 面积），
+        足以覆盖上面两种弹框，OCR 时间约为原来的三分之一。
+        不同分辨率/主题下弹框位置若有偏移，可在配置里用 ``dialog_ocr_region``
+        （相对 POS 窗口的 left/top/width/height）覆盖。
         """
+
         wl, wt, ww, wh = self._window_region()
-        x1 = wl + int(ww * 0.18)
-        x2 = wl + int(ww * 0.88)
-        y1 = wt + int(wh * 0.12)
-        y2 = wt + int(wh * 0.88)
-        return x1, y1, x2 - x1, y2 - y1
+        if self.config.dialog_ocr_region is not None:
+            left, top, width, height = self.config.dialog_ocr_region
+            return wl + left, wt + top, width, height
+        return (
+            wl + int(ww * 0.27),
+            wt + int(wh * 0.03),
+            max(1, int(ww * 0.46)),
+            max(1, int(wh * 0.44)),
+        )
 
     def _ocr_locate_discount_input(self, ref_candidate_y: int | None = None) -> tuple[int, int] | None:
         """在 F9 折扣弹框内用 OCR 定位"特价/金额"输入框。
@@ -1956,10 +2758,13 @@ class VisualPOSDriver(POSDriver):
           直接计算其质心 -> 返回相对 match.center 的精确 dx/dy。
         """
         if template_name in ("select_all",):
+            # 2026-12-21 实机：用户截的 select_all 模板 38×42 本身就只有
+            # 复选框（没有“右侧全选文字”）。实测点模板中心(39,294)不中、
+            # 向左偏9px(30,297)也不中，偏4px(35,294/34,297)才能命中。
+            # 因此取 w*0.11≈4px 的左偏，第一次点击就选中（旧代码偏9px，
+            # 要试到第3次才成功，白耗约2s）。
             w = int(match.width or 0)
-            # 复选框在模板左侧约 25% 处，模板中心落在"序号"文字上无效，
-            # 必须向左偏移到复选框中心；dy=+3 下移命中复选框中心。
-            return -int(w * 0.25), 3
+            return -max(2, int(w * 0.11)), 0
         if template_name in ("special_price_radio", "discount_ratio_radio"):
             precise = self._radio_circle_center_offset(match)
             if precise is not None:
@@ -2090,11 +2895,11 @@ class VisualPOSDriver(POSDriver):
             "radio 圆圈精确定位: match=%s,%s,%sx%s 阈值=%s 相对中心偏移 dx=%s dy=%s 评分=%.3f",
             mx, my, mw, mh, threshold, best_cx_rel, best_cy_rel, best_score,
         )
-        # 实测圆心检测结果整体偏左约 20px、偏上约 4px，统一向右下修正
-        if best_cx_rel is not None:
-            best_cx_rel += 20
-        if best_cy_rel is not None:
-            best_cy_rel += 4
+        # 注意：不要在最后再加固定像素的“向右下修正”。早期版本针对某张特定模板
+        # 加过 (+20, +4)，但对从当前真实界面截取的模板（如 142×54 的
+        # special_price_radio.png，圆圈质心约在模板内 x=19.5）检测结果本身已经
+        # 准确落在圆心上；再加 +20 会把点击点推到圆圈右侧的空白处，导致「特价」
+        # 选不上。这里直接返回基于实际像素质心算出的偏移。
         return best_cx_rel, best_cy_rel
 
     # 简单命名元组，用于 _try_click_special_radio_with_nudge 返回值
@@ -2455,6 +3260,7 @@ class VisualPOSDriver(POSDriver):
             default_threshold=self.config.template_threshold,
             timeout_seconds=timeout,
             base_region=base_region,
+            template_scale=self._template_scale_factor(name),
         )
 
     def _wait_for_pos_window(self, timeout_seconds: float) -> Any:
@@ -2479,12 +3285,8 @@ class VisualPOSDriver(POSDriver):
             raise POSDriverError(f"获取系统窗口失败: {exc}") from exc
 
     def _is_pos_title(self, title: str) -> bool:
-        if any(keyword and keyword in title for keyword in self.config.window_title_keywords):
-            return True
-        try:
-            return bool(re.match(self.config.window_title_regex, title))
-        except re.error:
-            return False
+        # 与 window_layout 的窗口查找共用同一套标题匹配规则
+        return matches_pos_title(title, self.config)
 
     def _activate_window(self) -> None:
         if self.window is None:
