@@ -347,7 +347,7 @@ def compute_right_side_layout(
     *,
     gap: int = 12,
     margin: int = 8,
-    min_width: int = 1100,
+    min_width: int = 560,
     min_height: int = 720,
 ) -> SideBySideLayout:
     """计算本软件贴在 POS 右侧时的窗口矩形。
@@ -382,7 +382,7 @@ def compute_right_side_layout(
             pos_fully_visible=pos_fully_visible,
             message=(
                 f"POS 窗口右侧仅剩 {max(0, available_width)}px 可用，"
-                f"至少需要 {min_width}px（留白 {gap}px + 窗口最小宽度 {min_width}px + 右边距 {margin}px）"
+                f"至少需要 {min_width}px（窗口最小宽度；另已扣除留白 {gap}px 与右边距 {margin}px）"
             ),
         )
 

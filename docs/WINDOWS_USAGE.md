@@ -94,7 +94,7 @@ python -m order_entry_bot.cli preview docs\orders.xlsx
 
 - `伯俊智能POS` 完整显示在左侧，保持你需要的窗口大小（程序不会移动/缩放它）。
 - 自动录单助手启动后会自动贴靠到 POS 窗口右侧；右上角有「⇥ 贴靠 POS 右侧」可随时重新贴靠。
-- 右侧至少留出 `window_layout_min_width_px`（默认 1100）像素宽的空间；不够时程序会提示，不会覆盖 POS。旧的多显示器用法仍然支持（POS 在哪个显示器，本软件就贴到那个显示器的 POS 右侧；或把 `window_layout` 设为 `off` 关闭自动移动窗口）。
+- 右侧至少留出 `window_layout_min_width_px`（默认 640）像素宽的空间；不够时程序会提示，不会覆盖 POS。窗口宽度不足 900px 时界面自动切换紧凑布局（头部按钮换行、操作按钮折成两行）。旧的多显示器用法仍然支持（POS 在哪个显示器，本软件就贴到那个显示器的 POS 右侧；或把 `window_layout` 设为 `off` 关闭自动移动窗口）。
 
 准备步骤：
 
@@ -232,7 +232,7 @@ dist\OrderEntryBot\OrderEntryBot.exe
 ### 提示无法贴靠 POS 右侧
 
 - 确认 POS 没有最小化，标题含 `伯俊` / `BPOS`。
-- 把 POS 窗口调窄或移到显示器左侧，给右边留出至少 `window_layout_min_width_px`（默认 1100）像素。
+- 把 POS 窗口调窄或移到显示器左侧，给右边留出至少 `window_layout_min_width_px`（默认 640）像素。
 - 再点「⇥ 贴靠 POS 右侧」；不想自动贴靠就在 `config/local.json` 里加 `"window_layout": "off"`。
 
 ### 无法激活虚拟环境

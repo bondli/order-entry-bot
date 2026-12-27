@@ -28,6 +28,10 @@ from .workflow import OrderEntryWorkflow
 
 DEFAULT_CONFIG_PATH = Path("config/local.json")
 
+# 窗口窄于该宽度时切换紧凑布局（头部按钮换行、操作按钮折成两行），
+# 保证在非 4K 显示器上「POS 占左、本软件占右」的并排用法也能完整显示。
+COMPACT_WINDOW_WIDTH = 900
+
 
 def _load_app_config() -> AppConfig:
     """加载 ``config/local.json``（如果存在），使 GUI 和 CLI 共享配置。"""
@@ -51,7 +55,7 @@ class OrderEntryApp(tk.Tk):
         self.title("自动录单助手")
         self.geometry("1440x900")
         self.minsize(
-            max(640, int(self.app_config.window_layout_min_width_px)),
+            max(480, int(self.app_config.window_layout_min_width_px)),
             max(480, int(self.app_config.window_layout_min_height_px)),
         )
 
@@ -79,6 +83,8 @@ class OrderEntryApp(tk.Tk):
         self._configure_style()
         self._build_ui()
         self._set_action_state("idle")
+        self._compact_mode = False
+        self.bind("<Configure>", self._on_window_configure)
         self.after(100, self._poll_queue)
         # 启动后自动把本窗口贴靠到 POS 窗口右侧（同一显示器，POS 完整可见）
         self.after(250, self._arrange_beside_pos)
@@ -110,41 +116,45 @@ class OrderEntryApp(tk.Tk):
         root.pack(fill=tk.BOTH, expand=True)
         self._build_header(root)
 
-        content = ttk.Frame(root, style="Root.TFrame", padding=(24, 24, 24, 0))
+        self.content = ttk.Frame(root, style="Root.TFrame", padding=(24, 24, 24, 0))
         # 上面信息区（文件、按钮、进度）只占它需要的高度，不参与纵向拉伸；
         # 把剩余的高度全部留给下面的运行日志。
-        content.pack(fill=tk.X, expand=False)
-        self._build_excel_card(content)
-        self._build_action_card(content)
-        self._build_progress_card(content)
+        self.content.pack(fill=tk.X, expand=False)
+        self._build_excel_card(self.content)
+        self._build_action_card(self.content)
+        self._build_progress_card(self.content)
 
         self._build_log_panel(root)
 
     def _build_header(self, parent: ttk.Frame) -> None:
-        header = ttk.Frame(parent, style="Header.TFrame", padding=(24, 14, 24, 14))
-        header.pack(fill=tk.X)
+        self.header = ttk.Frame(parent, style="Header.TFrame", padding=(24, 14, 24, 14))
+        self.header.pack(fill=tk.X)
 
-        icon = tk.Canvas(header, width=36, height=36, bg="#ffffff", highlightthickness=0)
+        # 宽屏时「图标+标题」与右侧按钮同一行；窄屏时按钮换到标题下方第二行。
+        self.header_identity = ttk.Frame(self.header, style="Header.TFrame")
+        icon = tk.Canvas(self.header_identity, width=36, height=36, bg="#ffffff", highlightthickness=0)
         icon.pack(side=tk.LEFT, padx=(0, 12))
         icon.create_oval(2, 2, 34, 34, fill="#4056e8", outline="#4056e8")
         icon.create_rectangle(12, 10, 24, 26, outline="#ffffff", width=2)
         icon.create_line(15, 15, 21, 15, fill="#ffffff", width=2)
         icon.create_line(15, 20, 21, 20, fill="#ffffff", width=2)
 
-        titles = ttk.Frame(header, style="Header.TFrame")
+        titles = ttk.Frame(self.header_identity, style="Header.TFrame")
         titles.pack(side=tk.LEFT)
         ttk.Label(titles, text="自动录单助手", style="HeaderTitle.TLabel").pack(anchor=tk.W)
         ttk.Label(titles, text="Auto Order Entry", style="HeaderSub.TLabel").pack(anchor=tk.W)
 
-        status = ttk.Frame(header, style="Header.TFrame")
-        status.pack(side=tk.RIGHT)
-        self.pos_badge = ttk.Label(status, textvariable=self.pos_status_var, style="Connected.TLabel")
+        self.header_actions = ttk.Frame(self.header, style="Header.TFrame")
+        self.pos_badge = ttk.Label(self.header_actions, textvariable=self.pos_status_var, style="Connected.TLabel")
         self.pos_badge.pack(side=tk.RIGHT)
-        ttk.Button(status, text="⇥ 贴靠 POS 右侧", style="Plain.TButton", command=self._dock_beside_pos_clicked).pack(side=tk.RIGHT, padx=(0, 12))
-        ttk.Button(status, text="✂ 模板截取", style="Plain.TButton", command=self._open_template_capture).pack(side=tk.RIGHT, padx=(0, 12))
+        ttk.Button(self.header_actions, text="⇥ 贴靠 POS 右侧", style="Plain.TButton", command=self._dock_beside_pos_clicked).pack(side=tk.RIGHT, padx=(0, 12))
+        ttk.Button(self.header_actions, text="✂ 模板截取", style="Plain.TButton", command=self._open_template_capture).pack(side=tk.RIGHT, padx=(0, 12))
+
+        self.header_identity.pack(side=tk.LEFT)
+        self.header_actions.pack(side=tk.RIGHT)
 
     def _build_excel_card(self, parent: ttk.Frame) -> None:
-        card = ttk.Frame(parent, style="Card.TFrame", padding=(22, 20, 22, 20))
+        self.excel_card = card = ttk.Frame(parent, style="Card.TFrame", padding=(22, 20, 22, 20))
         card.pack(fill=tk.X, pady=(0, 20))
         ttk.Label(card, text="▣  Excel 数据源", style="CardTitle.TLabel").pack(anchor=tk.W, pady=(0, 14))
 
@@ -161,19 +171,68 @@ class OrderEntryApp(tk.Tk):
         ttk.Label(meta, textvariable=self.order_count_var, style="Muted.TLabel").pack(side=tk.LEFT)
 
     def _build_action_card(self, parent: ttk.Frame) -> None:
-        card = ttk.Frame(parent, style="Card.TFrame", padding=(16, 16, 16, 16))
+        self.action_card = card = ttk.Frame(parent, style="Card.TFrame", padding=(16, 16, 16, 16))
         card.pack(fill=tk.X, pady=(0, 20))
-        self.preview_button = ttk.Button(card, text="◉  预览订单", style="Plain.TButton", command=self.preview_orders)
+        # 宽屏时两行并排成一行；窄屏时第二行折到下面（见 _apply_responsive_layout）。
+        self.action_row_primary = ttk.Frame(card, style="Card.TFrame")
+        self.action_row_secondary = ttk.Frame(card, style="Card.TFrame")
+        self.preview_button = ttk.Button(self.action_row_primary, text="◉  预览订单", style="Plain.TButton", command=self.preview_orders)
         self.preview_button.pack(side=tk.LEFT)
-        ttk.Separator(card, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=12)
-        self.start_button = ttk.Button(card, text="▷  开始录单", style="Primary.TButton", command=self.start)
-        self.start_button.pack(side=tk.LEFT, padx=(0, 12))
-        self.pause_button = ttk.Button(card, text="Ⅱ  暂停录单", style="Plain.TButton", command=self.pause)
+        ttk.Separator(self.action_row_primary, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=12)
+        self.start_button = ttk.Button(self.action_row_primary, text="▷  开始录单", style="Primary.TButton", command=self.start)
+        self.start_button.pack(side=tk.LEFT)
+        self.pause_button = ttk.Button(self.action_row_secondary, text="Ⅱ  暂停录单", style="Plain.TButton", command=self.pause)
         self.pause_button.pack(side=tk.LEFT, padx=(0, 12))
-        self.resume_button = ttk.Button(card, text="◉  继续录单", style="Plain.TButton", command=self.resume)
+        self.resume_button = ttk.Button(self.action_row_secondary, text="◉  继续录单", style="Plain.TButton", command=self.resume)
         self.resume_button.pack(side=tk.LEFT, padx=(0, 12))
-        self.stop_button = ttk.Button(card, text="□  停止录单", style="Danger.TButton", command=self.stop)
+        self.stop_button = ttk.Button(self.action_row_secondary, text="□  停止录单", style="Danger.TButton", command=self.stop)
         self.stop_button.pack(side=tk.LEFT)
+
+        self.action_row_primary.pack(side=tk.LEFT)
+        self.action_row_secondary.pack(side=tk.LEFT, padx=(12, 0))
+
+    def _on_window_configure(self, event: tk.Event) -> None:
+        """窗口宽度变化时切换紧凑/常规布局。"""
+
+        # 子控件的 <Configure> 也会经 bindtags 冒泡到顶层窗口，这里只关心窗口本身。
+        if event.widget is not self or event.width <= 1:
+            return
+        compact = int(event.width) < COMPACT_WINDOW_WIDTH
+        if compact == self._compact_mode:
+            return
+        self._compact_mode = compact
+        self._apply_responsive_layout()
+
+    def _apply_responsive_layout(self) -> None:
+        """按当前宽度重排头部与操作按钮，并收紧窄屏下的内边距。"""
+
+        compact = self._compact_mode
+
+        self.header_identity.pack_forget()
+        self.header_actions.pack_forget()
+        self.action_row_primary.pack_forget()
+        self.action_row_secondary.pack_forget()
+
+        if compact:
+            self.header.configure(padding=(14, 10, 14, 10))
+            self.header_identity.pack(side=tk.TOP, anchor=tk.W)
+            self.header_actions.pack(side=tk.TOP, anchor=tk.W, pady=(8, 0))
+            self.content.configure(padding=(12, 12, 12, 0))
+            self.excel_card.configure(padding=(12, 12, 12, 12))
+            self.action_card.configure(padding=(12, 12, 12, 12))
+            self.progress_card.configure(padding=(12, 12, 12, 12))
+            self.action_row_primary.pack(side=tk.TOP, fill=tk.X)
+            self.action_row_secondary.pack(side=tk.TOP, fill=tk.X, pady=(10, 0))
+        else:
+            self.header.configure(padding=(24, 14, 24, 14))
+            self.header_identity.pack(side=tk.LEFT)
+            self.header_actions.pack(side=tk.RIGHT)
+            self.content.configure(padding=(24, 24, 24, 0))
+            self.excel_card.configure(padding=(22, 20, 22, 20))
+            self.action_card.configure(padding=(16, 16, 16, 16))
+            self.progress_card.configure(padding=(22, 20, 22, 20))
+            self.action_row_primary.pack(side=tk.LEFT)
+            self.action_row_secondary.pack(side=tk.LEFT, padx=(12, 0))
 
     def _set_action_state(self, state: str) -> None:
         """根据 idle/running/paused/stopping 状态启用/禁用操作按钮。"""
@@ -192,7 +251,7 @@ class OrderEntryApp(tk.Tk):
         self.stop_button.configure(state=mapping["stop"])
 
     def _build_progress_card(self, parent: ttk.Frame) -> None:
-        card = ttk.Frame(parent, style="Card.TFrame", padding=(22, 20, 22, 20))
+        self.progress_card = card = ttk.Frame(parent, style="Card.TFrame", padding=(22, 20, 22, 20))
         card.pack(fill=tk.X, pady=(0, 20))
 
         top = ttk.Frame(card, style="Card.TFrame")
@@ -425,10 +484,16 @@ class OrderEntryApp(tk.Tk):
         ttk.Label(root, text=f"共 {len(orders)} 条订单，请核对后再开始录单", font=("Arial", 12, "bold")).pack(anchor=tk.W, pady=(0, 10))
 
         order_columns = ("order_no", "date", "total", "items", "payment")
-        order_table = ttk.Treeview(root, columns=order_columns, show="headings", height=9)
+        # 窄窗口下弹窗也窄，表格用横向滚动条保证列不被裁掉。
+        order_wrap = ttk.Frame(root)
+        order_wrap.pack(fill=tk.X)
+        order_table = ttk.Treeview(order_wrap, columns=order_columns, show="headings", height=9)
         for column, heading, width in zip(order_columns, ("订单号", "日期", "订单实收", "商品数", "支付方式"), (170, 110, 100, 80, 120), strict=True):
             order_table.heading(column, text=heading)
             order_table.column(column, width=width, anchor=tk.W)
+        order_xscroll = ttk.Scrollbar(order_wrap, orient=tk.HORIZONTAL, command=order_table.xview)
+        order_table.configure(xscrollcommand=order_xscroll.set)
+        order_xscroll.pack(side=tk.BOTTOM, fill=tk.X)
         order_table.pack(fill=tk.X)
         for index, order in enumerate(orders):
             # 用行索引作为 iid：解析时会拒绝重复订单号，但基于索引的 id 可确保对话框的健壮性。
@@ -436,10 +501,15 @@ class OrderEntryApp(tk.Tk):
 
         ttk.Label(root, text="商品明细", font=("Arial", 11, "bold")).pack(anchor=tk.W, pady=(16, 8))
         item_columns = ("order_no", "barcode", "quantity", "size_color", "item_received", "row")
-        item_table = ttk.Treeview(root, columns=item_columns, show="headings", height=12)
+        item_wrap = ttk.Frame(root)
+        item_wrap.pack(fill=tk.BOTH, expand=True)
+        item_table = ttk.Treeview(item_wrap, columns=item_columns, show="headings", height=12)
         for column, heading, width in zip(item_columns, ("订单号", "条码/SKU", "数量", "尺码/颜色", "商品实收", "Excel行"), (170, 190, 70, 180, 100, 70), strict=True):
             item_table.heading(column, text=heading)
             item_table.column(column, width=width, anchor=tk.W)
+        item_xscroll = ttk.Scrollbar(item_wrap, orient=tk.HORIZONTAL, command=item_table.xview)
+        item_table.configure(xscrollcommand=item_xscroll.set)
+        item_xscroll.pack(side=tk.BOTTOM, fill=tk.X)
         item_table.pack(fill=tk.BOTH, expand=True)
 
         def populate_items(selected_order_no: str | None = None) -> None:

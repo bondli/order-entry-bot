@@ -30,6 +30,25 @@ class TestComputeRightSideLayout:
         assert layout.available_width == 0
         assert "至少需要 1100px" in layout.message
 
+    def test_narrow_remaining_space_still_fits_compact_window(self):
+        # 非 4K 显示器：POS 占据左侧后右边仅剩 658px，紧凑布局（最小 640px）仍应贴靠成功
+        work = Rect(0, 0, 1920, 1040)
+        pos = Rect(0, 0, 1242, 1000)
+        layout = compute_right_side_layout(work, pos, gap=12, margin=8, min_width=640, min_height=720)
+        assert layout.ok
+        assert layout.available_width == 1920 - 8 - (1242 + 12)
+        assert layout.width == layout.available_width
+
+    def test_lowres_1920_with_1270px_pos_still_docks_with_560_min_width(self):
+        # 2026-12-27 实机：1920×1080@100%，POS 窗口约占 1270px → 右侧只剩 635px；
+        # 旧默认最小宽度 640 会让贴靠失败（差 5px）。新默认 560 应能正常贴靠。
+        work = Rect(0, 0, 1920, 1040)
+        pos = Rect(-5, 3, 1265, 794)
+        layout = compute_right_side_layout(work, pos, gap=12, margin=8, min_width=560, min_height=720)
+        assert layout.ok
+        assert layout.available_width == 1920 - 8 - (1265 + 12) == 635
+        assert layout.width == 635
+
     def test_partial_space_below_minimum_reports_available_width(self):
         work = Rect(0, 0, 1920, 1040)
         pos = Rect(0, 0, 1400, 1000)

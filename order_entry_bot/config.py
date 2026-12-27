@@ -198,8 +198,11 @@ class AppConfig:
     # 本软件窗口与 POS 窗口之间的间隙 / 与显示器工作区边缘的留白（物理像素）
     window_layout_gap_px: int = 12
     window_layout_margin_px: int = 8
-    # 贴靠后本软件窗口的最小尺寸；右侧空间不足时不会覆盖 POS，而是提示用户调整
-    window_layout_min_width_px: int = 1100
+    # 贴靠后本软件窗口的最小尺寸；右侧空间不足时不会覆盖 POS，而是提示用户调整。
+    # 默认 560 是为了兼容 1920×1080 等低分辨率显示器：POS 占左侧后右边
+    # 往往只剩六百多像素（实测 1920 宽屏上 POS 占 1270 → 只剩 635px），
+    # 界面在窄窗口下自动切换紧凑布局（标题/按钮折行）。
+    window_layout_min_width_px: int = 560
     window_layout_min_height_px: int = 720
 
 
@@ -252,7 +255,7 @@ def app_config_from_dict(data: dict[str, Any]) -> AppConfig:
         window_layout=str(data.get("window_layout", "right_of_pos")),
         window_layout_gap_px=int(data.get("window_layout_gap_px", 12)),
         window_layout_margin_px=int(data.get("window_layout_margin_px", 8)),
-        window_layout_min_width_px=int(data.get("window_layout_min_width_px", 1100)),
+        window_layout_min_width_px=int(data.get("window_layout_min_width_px", 560)),
         window_layout_min_height_px=int(data.get("window_layout_min_height_px", 720)),
     )
 

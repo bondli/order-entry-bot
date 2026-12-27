@@ -263,6 +263,62 @@ def _match_template_bgr(
     )
 
 
+def _match_template_bgr_blurred_multiscale(
+    name: str,
+    template_bgr,
+    screen_bgr,
+    threshold: float,
+    origin: tuple[int, int],
+    factors: tuple[float, ...],
+) -> MatchResult | None:
+    """低分辨率(96 DPI)屏上字体渲染差异的兜底匹配。
+
+    实机：模板是 144 DPI 下截的；换到 1920×1080 @100% 的窗口(约 1270×791)后，
+    按 96/144 缩放模板，date_label / total_discount 的 BGR 相关系数只有
+    0.63 / 0.74，达不到 0.8 阈值（Windows 低 DPI 下字体笔画更粗、带亚像素彩边，
+    和缩小的模板在像素级上差异明显；只是文字内容一模一样）。
+
+    先把两边转灰度并做 3×3 高斯模糊，消掉渲染锐度/彩边差异，再在基准缩放
+    附近做小范围多尺度搜索，实测这两张可恢复到 0.86 以上。仅作正常匹配
+    失败后的兜底，且兜底阈值至少 0.84，避免把无关模板误认出来。
+    """
+
+    if template_bgr is None or screen_bgr is None or not getattr(screen_bgr, "size", 0):
+        return None
+    height, width = template_bgr.shape[:2]
+    if height <= 0 or width <= 0:
+        return None
+    screen_gray = cv2.GaussianBlur(cv2.cvtColor(screen_bgr, cv2.COLOR_BGR2GRAY), (3, 3), 0)
+    best: tuple[float, tuple[int, int], int, int] | None = None
+    for factor in factors:
+        target_w = max(4, int(round(width * factor)))
+        target_h = max(4, int(round(height * factor)))
+        if target_w > screen_gray.shape[1] or target_h > screen_gray.shape[0]:
+            continue
+        interpolation = cv2.INTER_AREA if factor < 1.0 else cv2.INTER_CUBIC
+        scaled = cv2.resize(template_bgr, (target_w, target_h), interpolation=interpolation)
+        template_gray = cv2.GaussianBlur(cv2.cvtColor(scaled, cv2.COLOR_BGR2GRAY), (3, 3), 0)
+        result = cv2.matchTemplate(screen_gray, template_gray, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(result)
+        if best is None or max_val > best[0]:
+            best = (float(max_val), (int(max_loc[0]), int(max_loc[1])), target_w, target_h)
+    if best is None:
+        return None
+    effective_threshold = max(float(threshold), 0.84)
+    if best[0] < effective_threshold:
+        return None
+    return MatchResult(
+        name=name,
+        found=True,
+        x=best[1][0] + int(origin[0]),
+        y=best[1][1] + int(origin[1]),
+        width=best[2],
+        height=best[3],
+        confidence=best[0],
+        message=f"模糊多尺度回退匹配（低DPI字体渲染差异）",
+    )
+
+
 def find_template_in_image(
     name: str,
     template_path: str | Path,
@@ -291,7 +347,25 @@ def find_template_in_image(
         if template_bgr is None:
             return MatchResult(name=name, found=False, message=f"模板无法读取: {template}")
         screen_bgr = cv2.cvtColor(screen_rgb, cv2.COLOR_RGB2BGR)
-        return _match_template_bgr(name, template_bgr, screen_bgr, threshold, origin)
+        primary = _match_template_bgr(name, template_bgr, screen_bgr, threshold, origin)
+        if primary.found:
+            return primary
+        # 只有做了 DPI 缩放（跨 DPI）时才启用模糊多尺度兜底；同 DPI 下仍按原判定。
+        if template_scale is not None and abs(float(template_scale) - 1.0) >= 0.01:
+            try:
+                fallback = _match_template_bgr_blurred_multiscale(
+                    name,
+                    template_bgr,
+                    screen_bgr,
+                    threshold,
+                    origin,
+                    (0.94, 0.97, 1.0, 1.03, 1.06, 1.09, 1.12, 1.15),
+                )
+                if fallback is not None:
+                    return fallback
+            except Exception:
+                pass
+        return primary
     except Exception as exc:  # pragma: no cover - 取决于 GUI 环境
         return MatchResult(name=name, found=False, message=str(exc))
 

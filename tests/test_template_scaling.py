@@ -26,6 +26,7 @@ from order_entry_bot.template_metadata import (  # noqa: E402
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets" / "templates"
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "pos_cashier_clean_144dpi.png"
+LOWRES_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "pos_cashier_clean_96dpi.png"
 
 
 def _load_frame(second: float):
@@ -185,6 +186,36 @@ class TestScaledMatchingOnDifferentDpiFrames:
         snapshots = driver.inspect_cashier_nodes()
         assert all(snapshot.found for snapshot in snapshots)
         assert driver._is_cashier_page_clean() is True
+
+
+class TestLowResolutionDisplay:
+    def test_96dpi_lowres_real_screenshot_required_nodes_found(self, tmp_path, monkeypatch):
+        """实机 1920×1080@100%：1270×791 的 POS 窗口按 96/144 缩放后，低 DPI 字体
+        渲染差异会让 date_label / total_discount 的普通 BGR 匹配低于阈值。
+        模糊多尺度兜底应能找回它们，且不能误命中不存在的 discount_confirm。"""
+        frame = cv2.imread(str(LOWRES_FIXTURE))
+        assert frame is not None
+        height, width = frame.shape[:2]
+        driver = VisualPOSDriver(config=POSAutomationConfig())
+        driver.window = SimpleNamespace(left=0, top=0, width=width, height=height, _hWnd=12345)
+        driver._template_metadata = {"version": 1, "templates": {}}
+        monkeypatch.setattr(vd, "user_template_dir", lambda: tmp_path / "none_user_templates")
+        monkeypatch.setattr(vision, "user_template_dir", lambda: tmp_path / "none_user_templates")
+        monkeypatch.setattr(vd, "get_window_dpi", lambda hwnd: 96)
+        monkeypatch.setattr(driver, "_window_region", lambda: (0, 0, width, height))
+        monkeypatch.setattr(
+            vd,
+            "screenshot_image",
+            lambda region=None: Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)),
+        )
+        names = ["date_label", "barcode_input", "total_discount", "checkout", "order_total_amount", "select_all"]
+        matches = driver._match_window_templates(names)
+        assert all(matches[name].found for name in names), {
+            name: (matches[name].found, round(matches[name].confidence, 3)) for name in names
+        }
+        assert driver._is_cashier_page_clean() is True
+        absent = driver._match_window_templates(["discount_confirm"])["discount_confirm"]
+        assert absent.found is False, "模糊兜底不能把空白页误判成有折扣确认按钮"
 
 
 class TestLegacyTemplateDiscovery:

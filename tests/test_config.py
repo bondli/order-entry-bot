@@ -117,7 +117,7 @@ class TestConfigRoundTrip:
         assert config.window_layout == "right_of_pos"
         assert config.window_layout_gap_px == 12
         assert config.window_layout_margin_px == 8
-        assert config.window_layout_min_width_px == 1100
+        assert config.window_layout_min_width_px == 560
         assert config.window_layout_min_height_px == 720
         assert "date_label" in config.pos.templates
         assert "barcode_input" in config.pos.points
