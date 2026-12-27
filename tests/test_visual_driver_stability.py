@@ -258,22 +258,31 @@ class TestItemAdditionDetection:
         )
         assert len(clock.sleeps) == 0  # 第一次检查即通过，无需等待
 
-    def test_select_all_does_not_click_again_after_state_change(self, monkeypatch):
-        """点击后像素变化但深色判定为 False 时，旧实现会再点一次把全选取消。"""
+    def _select_all_driver(self, monkeypatch, checked_states):
         driver = VisualPOSDriver(config=POSAutomationConfig())
         monkeypatch.setattr(vd, "time", FakeClock())
         monkeypatch.setattr(driver, "_activate_window", lambda: None)
-        monkeypatch.setattr(driver, "_is_select_all_checked", lambda: False)
+        checked = iter(checked_states)
+        monkeypatch.setattr(driver, "_is_select_all_checked", lambda: next(checked))
         captures = iter([([0] * 100, 10), ([255] * 100, 10), ([255] * 100, 10)])
         monkeypatch.setattr(driver, "_capture_checkbox_pixels", lambda: next(captures))
         clicks: list[object] = []
         monkeypatch.setattr(
             driver, "_click_node_or_point", lambda *args, **kwargs: clicks.append(args) or True
         )
+        return driver, clicks
 
+    def test_select_all_stops_as_soon_as_checkmark_is_detected(self, monkeypatch):
+        driver, clicks = self._select_all_driver(monkeypatch, [False, True])
         driver.select_all_items()
+        assert len(clicks) == 1, "对勾出现就应结束，不能补点第二次把全选切掉"
 
-        assert len(clicks) == 1, "状态已变化就应结束，不能补点第二次把全选切掉"
+    def test_select_all_focus_only_pixel_change_does_not_count_as_checked(self, monkeypatch):
+        """2026-12-27 低分辨率实机：第一次点击只给复选框加了焦点蓝框（像素差
+        4.0%）但对勾没出现、实际 0 行被选中。应继续微调点击，而不是误判成功。"""
+        driver, clicks = self._select_all_driver(monkeypatch, [False, False, True])
+        driver.select_all_items()
+        assert len(clicks) == 2, "像素变化但没有对勾时应继续尝试点击"
 
 
 def _make_order(total: str = "150.00") -> Order:

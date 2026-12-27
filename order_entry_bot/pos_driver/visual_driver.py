@@ -1214,44 +1214,38 @@ class VisualPOSDriver(POSDriver):
         return diff_count / len(before)
 
     def _is_select_all_checked(self) -> bool | None:
-        """检测 select_all 复选框是否已勾选（深色像素法）。
+        """检测表头全选复选框是否已勾选（整块模板区域的深色像素占比）。
 
-        截取模板左侧复选框区域，内缩排除边框后统计深色像素占比。
-        勾选后内部出现对勾/填充，深色占比高于未勾选。
-        返回 None 表示无法检测。
+        旧实现只裁左侧 40%（15px），根本看不到框中央的对勾 → 始终 0.0%。
+        2026-12-27 低分辨率实机：模板缩到 25×28 后，点击表头复选框首先只给
+        它“焦点蓝框”——像素差异 4.0%（>3% 阈值）被误当“已全选”，实际 0 行
+        被选中 → F9 打开的是单行折扣弹窗、而非批量确认框，随后确认逻辑又把
+        弹窗自己的「确定」当批量确认按钮点了，把折扣率按 0 提交。
+        真正勾选后整块深色(灰度<150)像素占比约 4%（未勾选 / 仅焦点为 0%），
+        所以这里量整块；并复用已定位的 _checkbox_box（勾选后未勾选模板会
+        失配，重新模板匹配要白等 3 秒）。
         """
-        match = self._try_find_template("select_all", timeout=3.0)
-        if not match.found or match.x is None or match.y is None or match.width is None or match.height is None:
-            return None
+        box = getattr(self, "_checkbox_box", None)
+        if box is None:
+            match = self._try_find_template("select_all", timeout=3.0)
+            if not match.found or match.x is None or match.y is None or match.width is None or match.height is None:
+                return None
+            box = (int(match.x), int(match.y), int(match.width), int(match.height))
+            self._checkbox_box = box
         try:
             from order_entry_bot.vision import screenshot_image
         except Exception:
             return None
         try:
-            left, top, w, h = match.x, match.y, match.width, match.height
-            cb_w = int(w * 0.40)
-            image = screenshot_image(region=(left, top, cb_w, h)).convert("L")
+            left, top, w, h = box
+            image = screenshot_image(region=(left, top, w, h)).convert("L")
             pixels = list(image.getdata())
             if not pixels:
                 return None
-            inset = 3
-            iw = max(1, cb_w - inset * 2)
-            ih = max(1, h - inset * 2)
-            dark_count = 0
-            inner_total = 0
-            for row in range(inset, inset + ih):
-                for col in range(inset, inset + iw):
-                    idx = row * cb_w + col
-                    if idx >= len(pixels):
-                        continue
-                    inner_total += 1
-                    if pixels[idx] < 150:  # 放宽深色阈值，覆盖灰色对勾
-                        dark_count += 1
-            if inner_total == 0:
-                return None
-            dark_ratio = dark_count / inner_total
+            dark_count = sum(1 for value in pixels if value < 150)
+            dark_ratio = dark_count / len(pixels)
             self.logger.info("复选框深色占比: %.1f%%", dark_ratio * 100)
-            return dark_ratio > 0.05
+            return dark_ratio > 0.015
         except Exception as exc:
             self.logger.debug("复选框勾选状态检测失败: %s", exc)
             return None
@@ -1287,25 +1281,25 @@ class VisualPOSDriver(POSDriver):
                 return
             after_pixels, _ = after
             diff_ratio = self._pixel_diff_ratio(baseline_pixels, after_pixels)
+            # 判定成功条件：必须是真正出现对勾（深色占比>1.5%）。不能只看
+            # 点击前后像素差：低分辨率下点完只是给复选框加了“焦点蓝框”，
+            # 差异也有 4.0%，却一行都没选中（2026-12-27 14:14 实机）。
+            is_checked = self._is_select_all_checked()
             self.logger.info(
-                "全选校验 (尝试 %s/%s, 微调(%s,%s)): 整块复选框像素差异 %.1f%%",
-                attempt + 1, max_attempts, ndx, ndy, diff_ratio * 100,
+                "全选校验 (尝试 %s/%s, 微调(%s,%s)): 整块复选框像素差异 %.1f%%, 对勾=%s",
+                attempt + 1, max_attempts, ndx, ndy, diff_ratio * 100, is_checked,
             )
-            # 判定成功条件：点击前后整块复选框像素明显变化（点击生效）。
-            # 不再调用 _is_select_all_checked()：勾选后未勾选模板会失配，
-            # 它内部的模板匹配又要白等 3 秒；而且旧实现只裁左侧 40% 看不到对勾。
-            if diff_ratio > 0.03:
-                # 像素相对点击前已经明显变化 = 这次点击生效（从「未勾选」变成了
-                # 「已勾选」的另一种样式）。旧实现在这里还会「补点一次切回」，
-                # 若深色像素法对浅色/彩色选中态漏判，第二次点击就把刚勾上的
-                # 全选又取消了，后续 F9 只会改到单行商品——金额校验随之失败。
-                # 这里不再补点，直接以「状态已变化」为通过依据。
+            if is_checked is True:
                 self.logger.info(
-                    "已点击商品列表全选并校验通过 (尝试 %s/%s, 微调(%s,%s)): 点击前后像素变化 %.1f%%（状态已切换，不再补点）",
+                    "已点击商品列表全选并校验通过 (尝试 %s/%s, 微调(%s,%s)): 复选框对勾已出现",
                     attempt + 1, max_attempts, ndx, ndy,
-                    diff_ratio * 100,
                 )
                 return
+            if diff_ratio > 0.03:
+                self.logger.info(
+                    "全选校验 (尝试 %s/%s): 像素有变化 %.1f%% 但未检测到对勾（可能是焦点框），继续微调点击",
+                    attempt + 1, max_attempts, diff_ratio * 100,
+                )
         raise POSDriverError(
             "全选商品失败：连续多次点击后复选框状态无变化。"
             "请检查 select_all 模板是否准确覆盖复选框，或在 POS 中手动全选后继续。"
@@ -2815,10 +2809,15 @@ class VisualPOSDriver(POSDriver):
         if mw < 10 or mh < 10:
             return None
         try:
-            # 放宽裁剪，避免圆圈边缘被模板 bbox 切到
+            # 右侧/上下放宽裁剪（避免圆圈边缘被模板 bbox 切到），但左侧绝不外扩：
+            # 低分辨率窗口下对话框左边界离单选按钮列只有二十多像素，旧代码向左
+            # 扩 pad_x 后会把对话框左侧的深色边框线截进搜索区；质心检测又把
+            # 最靠左的边框线当成“圆圈” → 点击点偏左约 25px，落在圆外，还误报
+            # “圆心 100% 已填充” → 不点特价 radio，金额被写进默认聚焦的折扣率
+            # 框（2026-12-27 14:23 实机复现）。因此搜索区从 match.x 本身开始。
             pad_x = min(20, max(4, mw // 8))
             pad_y = min(10, max(2, mh // 6))
-            region = (mx - pad_x, my - pad_y, mw + pad_x * 2, mh + pad_y * 2)
+            region = (mx, my - pad_y, mw + pad_x, mh + pad_y * 2)
             image = screenshot_image(region=region).convert("L")
         except Exception as exc:
             self.logger.debug("radio 截图失败回退固定偏移: %s", exc)
@@ -2886,7 +2885,7 @@ class VisualPOSDriver(POSDriver):
                     score = leftness * 5.0 + circularity * 3.0 + size_ok * 2.0
                     if score > best_score:
                         best_score = score
-                        cx_screen = (mx - pad_x) + ccx
+                        cx_screen = mx + ccx
                         cy_screen = (my - pad_y) + ccy
                         mc_x = mx + mw / 2.0
                         mc_y = my + mh / 2.0
@@ -3159,14 +3158,26 @@ class VisualPOSDriver(POSDriver):
         except Exception:
             return False
         try:
-            # 截取以圆心为中心的 24x24 区域（覆盖整个 radio 圆圈）
-            size = 24
+            # 低分辨率下 radio 会随 DPI 缩小（96/144≈0.667）。旧探针固定用
+            # 24×24 区域 + 距离 8~11 的“外圈环带”，在 96 DPI 下这个环带会落在
+            # 圆外纯白背景上：未选中的空心圆 圆心均值223 / 外圈均值255，差值
+            # 32>25 → 规则2 误报“圆心已填充”，于是不点「特价」radio、把金额
+            # 敲进默认的折扣率输入框（2026-12-27 14:23 实机复现）。
+            # 现在按模板缩放比等比缩放探针区域、内圈与环带半径。
+            scale = None
+            try:
+                scale = self._template_scale_factor("special_price_radio")
+            except Exception:
+                scale = None
+            scale = float(scale) if scale and scale > 0 else 1.0
+            # 截取以圆心为中心的 24×24（按 DPI 缩放）区域，覆盖整个 radio 圆圈
+            size = max(12, int(round(24 * scale)))
             half = size // 2
             region = (center_x - half, center_y - half, size, size)
             image = screenshot_image(region=region).convert("L")
             pixels = image.load()
             w, h = image.size
-            inner = 6
+            inner = max(6, int(round(6 * scale)))
             pad = (size - inner) // 2
             dark_count = 0
             inner_total = 0
@@ -3185,7 +3196,7 @@ class VisualPOSDriver(POSDriver):
                         inner_sum += value
                         if value < 160:  # 深色阈值放宽，覆盖蓝色/灰色填充
                             dark_count += 1
-                    elif 8 <= distance <= 11:
+                    elif 8 * scale <= distance <= 11 * scale:
                         # 外圈环带：作为"未填充底色"的参考基准
                         ring_total += 1
                         ring_sum += value
@@ -3271,6 +3282,17 @@ class VisualPOSDriver(POSDriver):
             return MatchResult(name=name, found=False, message="未配置模板")
         template_dir = self.config.template_dir
         base_region = self._window_region() if self.config.search_only_pos_window and self.window is not None else None
+        if name == "select_all" and base_region is not None:
+            # 「全选」复选框在表头，而每条商品行的行复选框外观与它几乎一样。
+            # 低分辨率(96 DPI)下实测：表头匹配度 0.946，行1/行2 是 0.958 ——
+            # 直接取全局最佳会点到【第一行的行复选框】，只选中一行！
+            # 之后 F9 不会弹「多行明细是否继续」提示，而是直接弹折扣弹框；
+            # 旧的批量确认逻辑又会把弹框里的「确定」当成提示框确定去点，
+            # 导致把折扣率按 0 提交（2026-12-27 14:14 实机事故）。
+            # select_all 模板永远只用于表头复选框，这里把搜索范围限制在窗口
+            # 顶部 28% 的表头带（实测表头复选框中心在约 24% 窗高处）。
+            wl, wt, ww, wh = base_region
+            base_region = (wl, wt, ww, max(40, int(round(wh * 0.28))))
         return wait_template(
             name=name,
             template=template,

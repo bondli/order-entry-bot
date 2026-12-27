@@ -27,6 +27,7 @@ from order_entry_bot.template_metadata import (  # noqa: E402
 ASSETS = Path(__file__).resolve().parents[1] / "assets" / "templates"
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "pos_cashier_clean_144dpi.png"
 LOWRES_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "pos_cashier_clean_96dpi.png"
+LOWRES_DIALOG_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "pos_discount_dialog_96dpi.png"
 
 
 def _load_frame(second: float):
@@ -203,11 +204,13 @@ class TestLowResolutionDisplay:
         monkeypatch.setattr(vision, "user_template_dir", lambda: tmp_path / "none_user_templates")
         monkeypatch.setattr(vd, "get_window_dpi", lambda hwnd: 96)
         monkeypatch.setattr(driver, "_window_region", lambda: (0, 0, width, height))
-        monkeypatch.setattr(
-            vd,
-            "screenshot_image",
-            lambda region=None: Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)),
-        )
+        def fake_screenshot(region=None):
+            return Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+
+        monkeypatch.setattr(vd, "screenshot_image", fake_screenshot)
+        # _radio_circle_center_offset / _is_radio_filled 内部是
+        # from order_entry_bot.vision import screenshot_image（运行时取 vision 模块属性）
+        monkeypatch.setattr(vision, "screenshot_image", fake_screenshot)
         names = ["date_label", "barcode_input", "total_discount", "checkout", "order_total_amount", "select_all"]
         matches = driver._match_window_templates(names)
         assert all(matches[name].found for name in names), {
@@ -216,6 +219,42 @@ class TestLowResolutionDisplay:
         assert driver._is_cashier_page_clean() is True
         absent = driver._match_window_templates(["discount_confirm"])["discount_confirm"]
         assert absent.found is False, "模糊兜底不能把空白页误判成有折扣确认按钮"
+
+    def test_96dpi_discount_dialog_radio_center_and_probe(self, tmp_path, monkeypatch):
+        """2026-12-27 低分辨率实机：对话框左边界离单选列很近，旧的左扩 padding
+        把边框当圆圈 → 点击点偏左 25px；旧的固定 24×24 探针又把未选中的空心圆
+        误判为已填充 → 不点特价 radio 就把金额敲进折扣率输入框。"""
+        frame = cv2.imread(str(LOWRES_DIALOG_FIXTURE))
+        assert frame is not None
+        height, width = frame.shape[:2]
+        driver = VisualPOSDriver(config=POSAutomationConfig())
+        driver.window = SimpleNamespace(left=0, top=0, width=width, height=height, _hWnd=12345)
+        driver._template_metadata = {"version": 1, "templates": {}}
+        monkeypatch.setattr(vd, "user_template_dir", lambda: tmp_path / "none_user_templates")
+        monkeypatch.setattr(vision, "user_template_dir", lambda: tmp_path / "none_user_templates")
+        monkeypatch.setattr(vd, "get_window_dpi", lambda hwnd: 96)
+        monkeypatch.setattr(driver, "_window_region", lambda: (0, 0, width, height))
+        def fake_screenshot(region=None):
+            if region is None:
+                return Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            left, top, region_w, region_h = region
+            crop = frame[max(0, top):max(0, top) + region_h, max(0, left):max(0, left) + region_w]
+            return Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
+
+        monkeypatch.setattr(vd, "screenshot_image", fake_screenshot)
+        monkeypatch.setattr(vision, "screenshot_image", fake_screenshot)
+        match = driver._match_window_templates(["special_price_radio"])["special_price_radio"]
+        assert match.found, match.message
+        offset = driver._radio_circle_center_offset(match)
+        assert offset is not None
+        click_x = match.center[0] + offset[0]
+        click_y = match.center[1] + offset[1]
+        # 实机低分辨率截屏里“特价” radio 圆心约在 (429,206)
+        assert abs(click_x - 429) <= 4 and abs(click_y - 206) <= 4, (click_x, click_y)
+        # 截屏时折扣率选中、特价未选中 → 特价圆心探针必须为 False
+        assert driver._is_radio_filled(click_x, click_y) is False
+        # 已选中的“折扣率” radio 圆心（约 428,156）探针应为 True，证明探针本身没坏
+        assert driver._is_radio_filled(428, 156) is True
 
 
 class TestLegacyTemplateDiscovery:
